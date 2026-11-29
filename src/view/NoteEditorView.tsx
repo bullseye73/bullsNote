@@ -1750,14 +1750,14 @@ export function NoteEditorView({
           </Group>
           <Group gap="xs">
             {GoogleDriveService.isNoteUnsynced(selected) && (
-              <Tooltip label="Google Drive에 아직 동기화되지 않은 변경사항이 있습니다 (동기화 완료 시 자동으로 사라집니다)">
+              <Tooltip label="Google Drive에 아직 백업되지 않은 변경사항이 있습니다 (Drive 수동 백업 시 자동으로 사라집니다)">
                 <Badge
                   size="xs"
                   variant="light"
                   color="orange"
                   leftSection={<IconCloudUpload size={11} />}
                 >
-                  미동기화
+                  백업안됨
                 </Badge>
               </Tooltip>
             )}

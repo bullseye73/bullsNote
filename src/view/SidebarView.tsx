@@ -282,7 +282,7 @@ export function SidebarView({ onOpenGoogleSyncModal: _onOpenGoogleSyncModal }: S
     [sortedProjects]
   );
 
-  // 모달 상위 폴더 드롭다운 선택지 (순환 참조 및 최대 3단계 깊이 초과 후보 제외)
+  // 모달 상위 폴더 드롭다운 선택지 (순환 참조 및 최대 4단계 깊이 초과 후보 제외)
   const parentSelectOptions = useMemo(() => {
     const flat = flattenProjectTree(projectTree);
     const opts: Array<{ value: string; label: string; disabled?: boolean }> = [
@@ -614,7 +614,7 @@ export function SidebarView({ onOpenGoogleSyncModal: _onOpenGoogleSyncModal }: S
 
       <Divider color="var(--bn-border-subtle)" />
 
-      {/* 폴더 / 프로젝트 탐색 섹션 (최대 3단계 계층 트리 지원) */}
+      {/* 폴더 / 프로젝트 탐색 섹션 (최대 4단계 계층 트리 지원) */}
       <Group
         justify="space-between"
         px={4}
@@ -645,7 +645,7 @@ export function SidebarView({ onOpenGoogleSyncModal: _onOpenGoogleSyncModal }: S
           setDropTargetProjectId(null);
         }}
       >
-        <Tooltip label={draggingProjectId ? '여기에 놓으면 최상위(루트) 폴더로 이동합니다' : '최대 3단계 계층 폴더 관리 (드래그 앤 드롭 지원)'}>
+        <Tooltip label={draggingProjectId ? '여기에 놓으면 최상위(루트) 폴더로 이동합니다' : '최대 4단계 계층 폴더 관리 (드래그 앤 드롭 지원)'}>
           <Text size="xs" fw={600} c="dimmed" style={{ letterSpacing: '0.2px', cursor: 'default' }}>
             폴더 ({regularProjects.length})
           </Text>
@@ -756,20 +756,23 @@ export function SidebarView({ onOpenGoogleSyncModal: _onOpenGoogleSyncModal }: S
                       transition: 'all 0.12s ease',
                     }}
                   >
-                    {depth > 0 && (
-                      <span
-                        aria-hidden
-                        style={{
-                          position: 'absolute',
-                          left: (depth - 1) * 14 + 10,
-                          top: 2,
-                          bottom: 2,
-                          width: 1,
-                          backgroundColor: 'var(--bn-border-subtle)',
-                          pointerEvents: 'none',
-                        }}
-                      />
-                    )}
+                    {depth > 0 &&
+                      Array.from({ length: depth }, (_, level) => (
+                        <span
+                          key={level}
+                          aria-hidden
+                          style={{
+                            position: 'absolute',
+                            left: level * 14 + 10,
+                            top: 0,
+                            bottom: 0,
+                            width: 0,
+                            borderLeft: '1px solid var(--bn-border-subtle)',
+                            opacity: level === depth - 1 ? 0.9 : 0.55,
+                            pointerEvents: 'none',
+                          }}
+                        />
+                      ))}
                     <NavLink
                       label={proj.name}
                       leftSection={
@@ -854,7 +857,7 @@ export function SidebarView({ onOpenGoogleSyncModal: _onOpenGoogleSyncModal }: S
                               >
                                 {canAddSubFolder
                                   ? '하위 폴더 추가'
-                                  : '하위 폴더 추가 (최대 3단계 제한)'}
+                                  : '하위 폴더 추가 (최대 4단계 제한)'}
                               </Menu.Item>
                               <Menu.Item
                                 leftSection={<IconPencil size={14} />}
@@ -1203,7 +1206,7 @@ export function SidebarView({ onOpenGoogleSyncModal: _onOpenGoogleSyncModal }: S
           />
 
           <Select
-            label="상위 폴더 위치 (최대 3단계 계층)"
+            label="상위 폴더 위치 (최대 4단계 계층)"
             description="최상위 폴더로 만들거나 기존 폴더의 하위 폴더로 배치할 수 있습니다."
             data={parentSelectOptions}
             value={formParentId ?? '__ROOT__'}

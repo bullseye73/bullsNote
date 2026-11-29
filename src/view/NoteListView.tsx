@@ -16,6 +16,8 @@ import {
 import {
   IconChevronDown,
   IconChevronRight,
+  IconChevronsDown,
+  IconChevronsUp,
   IconCloudUpload,
   IconCopy,
   IconDots,
@@ -23,6 +25,8 @@ import {
   IconGripVertical,
   IconIndentDecrease,
   IconIndentIncrease,
+  IconLayoutList,
+  IconList,
   IconBellRinging,
   IconCalendar,
   IconCalendarEvent,
@@ -33,8 +37,8 @@ import {
   IconTrash,
   IconX,
 } from '@tabler/icons-react';
-import { useState, useCallback, useMemo } from 'react';
-import { PastelColorConfig, PASTEL_COLORS, flattenProjectTree, getPastelConfig, TreeNode } from '../model/Note';
+import { useState, useCallback, useMemo, useEffect } from 'react';
+import { Note, PastelColorConfig, PASTEL_COLORS, flattenProjectTree, getPastelConfig, TreeNode } from '../model/Note';
 import { useNotes } from '../controller/NotesController';
 import { getSearchSnippet } from '../model/SearchService';
 import { HighlightText } from './HighlightText';
@@ -49,6 +53,9 @@ import {
 import { buildNoteHierarchy, cleanExcerpt } from '../model/treeUtils';
 import { GoogleDriveService } from '../model/GoogleDriveService';
 import { getDueDateBadgeInfo } from '../model/PlannerService';
+
+const COLLAPSE_MAP_STORAGE_KEY = 'bullsnote.notes.collapseMap.v1';
+const COMPACT_DENSITY_STORAGE_KEY = 'bullsnote.notes.compactDensity';
 
 function RowActions({
   id,
@@ -420,8 +427,9 @@ function TreeRow({
   node,
   depth,
   prevSibling,
-  collapsed,
+  isNodeCollapsed,
   onToggle,
+  compactDensity,
   draggingId,
   dropTargetId,
   onDragStart,
@@ -434,8 +442,9 @@ function TreeRow({
   node: TreeNode;
   depth: number;
   prevSibling: boolean;
-  collapsed: Set<string>;
-  onToggle(id: string): void;
+  isNodeCollapsed: (note: Note) => boolean;
+  onToggle: (id: string, currentCollapsed: boolean) => void;
+  compactDensity: boolean;
   draggingId: string | null;
   dropTargetId: string | null;
   onDragStart: (id: string, e: React.DragEvent) => void;
@@ -455,7 +464,7 @@ function TreeRow({
   const effectiveTodoStatus = isTodoItem ? getEffectiveTodoStatus(n, notes) : undefined;
   const isTodoDone = effectiveTodoStatus === 'done';
   const active = !isSystemGroup && n.id === selectedId;
-  const isCollapsed = collapsed.has(n.id);
+  const isCollapsed = isNodeCollapsed(n);
   const cfg = getPastelConfig(n.color);
 
   const isNoteLocked = false;
@@ -466,28 +475,44 @@ function TreeRow({
 
   return (
     <>
-      <Card
-        withBorder
-        radius="md"
-        shadow={active ? 'xs' : 'none'}
-        data-active={active}
-        className={`note-card-item ${active ? 'active-pastel-card' : 'inactive-note-card'}`}
-        draggable={canDrag}
-        onDragStart={(e) => {
-          if (canDrag) onDragStart(n.id, e);
-        }}
-        onDragEnd={onDragEnd}
-        onDragOver={(e) => onDragOver(n.id, e)}
-        onDragLeave={(e) => onDragLeave(n.id, e)}
-        onDrop={(e) => onDrop(n.id, e)}
-        style={{
-          cursor: isSystemGroup ? 'pointer' : isDragging ? 'grabbing' : 'grab',
-          marginLeft: depth * 14,
-          borderColor: isOver
-            ? 'var(--mantine-color-blue-5)'
-            : active
-            ? cfg.border
-            : 'var(--bn-border-subtle)',
+      <div style={{ position: 'relative', paddingLeft: depth * 14 }}>
+        {depth > 0 &&
+          Array.from({ length: depth }).map((_, level) => (
+            <span
+              key={level}
+              aria-hidden="true"
+              style={{
+                position: 'absolute',
+                left: level * 14 + 6,
+                top: -4,
+                bottom: -4,
+                width: 1,
+                backgroundColor: 'var(--bn-border-subtle)',
+                pointerEvents: 'none',
+              }}
+            />
+          ))}
+        <Card
+          withBorder
+          radius="md"
+          shadow={active ? 'xs' : 'none'}
+          data-active={active}
+          className={`note-card-item ${active ? 'active-pastel-card' : 'inactive-note-card'}`}
+          draggable={canDrag}
+          onDragStart={(e) => {
+            if (canDrag) onDragStart(n.id, e);
+          }}
+          onDragEnd={onDragEnd}
+          onDragOver={(e) => onDragOver(n.id, e)}
+          onDragLeave={(e) => onDragLeave(n.id, e)}
+          onDrop={(e) => onDrop(n.id, e)}
+          style={{
+            cursor: isSystemGroup ? 'pointer' : isDragging ? 'grabbing' : 'grab',
+            borderColor: isOver
+              ? 'var(--mantine-color-blue-5)'
+              : active
+              ? cfg.border
+              : 'var(--bn-border-subtle)',
           borderLeft: isOver
             ? '5px solid var(--mantine-color-blue-5)'
             : active
@@ -511,12 +536,12 @@ function TreeRow({
         }}
         onClick={() => {
           if (isSystemGroup) {
-            onToggle(n.id);
+            onToggle(n.id, isCollapsed);
           } else {
             select(n.id);
           }
         }}
-        py={8}
+        py={4}
         px="xs"
       >
         {/* 1줄: 드래그 핸들 + 펼치기/접기 + 제목 + 상태/알람/자식수 뱃지 + 액션 버튼 */}
@@ -543,7 +568,7 @@ function TreeRow({
                 variant="subtle"
                 onClick={(e) => {
                   e.stopPropagation();
-                  onToggle(n.id);
+                  onToggle(n.id, isCollapsed);
                 }}
                 aria-label={isCollapsed ? '펼치기' : '접기'}
                 style={{
@@ -647,7 +672,7 @@ function TreeRow({
                 );
               })()}
             {!isSystemGroup && GoogleDriveService.isNoteUnsynced(n) && (
-              <Tooltip label="미동기화 노트 (Google Drive 동기화 완료 시 자동으로 표시가 사라집니다)">
+              <Tooltip label="Google Drive에 아직 백업되지 않은 변경사항이 있습니다 (Drive 수동 백업 시 사라집니다)">
                 <Badge
                   size="xs"
                   variant="light"
@@ -655,7 +680,7 @@ function TreeRow({
                   leftSection={<IconCloudUpload size={10} />}
                   style={{ flexShrink: 0, paddingLeft: 4, paddingRight: 5 }}
                 >
-                  미동기화
+                  백업안됨
                 </Badge>
               </Tooltip>
             )}
@@ -704,7 +729,8 @@ function TreeRow({
         </Group>
 
         {/* 2줄: 작성일시와 상세 내용만 정제하여 1줄로 컴팩트하게 표시 */}
-        <Group gap={6} wrap="nowrap" mt={4} pl={canDrag ? 30 : 20} style={{ minWidth: 0, overflow: 'hidden' }}>
+        {!compactDensity && (
+        <Group gap={6} wrap="nowrap" mt={2} pl={canDrag ? 30 : 20} style={{ minWidth: 0, overflow: 'hidden' }}>
           {n.systemGroupType ? (
             <Text
               size="xs"
@@ -748,7 +774,9 @@ function TreeRow({
             </>
           )}
         </Group>
+        )}
       </Card>
+      </div>
       {!isCollapsed &&
         node.children.map((c, i) => (
           <TreeRow
@@ -756,8 +784,9 @@ function TreeRow({
             node={c}
             depth={depth + 1}
             prevSibling={i > 0}
-            collapsed={collapsed}
+            isNodeCollapsed={isNodeCollapsed}
             onToggle={onToggle}
+            compactDensity={compactDensity}
             draggingId={draggingId}
             dropTargetId={dropTargetId}
             onDragStart={onDragStart}
@@ -789,20 +818,100 @@ export function NoteListView() {
     changeTodoStatus,
     setParent,
   } = useNotes();
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [collapseMap, setCollapseMap] = useState<Record<string, boolean>>(() => {
+    try {
+      const saved = localStorage.getItem(COLLAPSE_MAP_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, boolean>;
+        }
+      }
+    } catch { }
+    return {};
+  });
+  const [compactDensity, setCompactDensity] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(COMPACT_DENSITY_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dropTargetId, setDropTargetId] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(COLLAPSE_MAP_STORAGE_KEY, JSON.stringify(collapseMap));
+    } catch { }
+  }, [collapseMap]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(COMPACT_DENSITY_STORAGE_KEY, String(compactDensity));
+    } catch { }
+  }, [compactDensity]);
 
   // O(N)으로 전체 계층 구조 및 자손 수를 1회만 계산
   const hierarchy = useMemo(() => buildNoteHierarchy(notes), [notes]);
 
-  const toggle = (id: string) =>
-    setCollapsed((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
+  const isNodeCollapsed = useCallback(
+    (note: Note): boolean => {
+      if (Object.prototype.hasOwnProperty.call(collapseMap, note.id)) {
+        return Boolean(collapseMap[note.id]);
+      }
+      if (Boolean(note.systemGroupType)) {
+        return true;
+      }
+      return false;
+    },
+    [collapseMap]
+  );
+
+  const toggle = useCallback((id: string, currentCollapsed: boolean) => {
+    setCollapseMap((prev) => ({
+      ...prev,
+      [id]: !currentCollapsed,
+    }));
+  }, []);
+
+  const expandableNodes = useMemo(() => {
+    const list: Note[] = [];
+    const walk = (nodes: TreeNode[]) => {
+      for (const item of nodes) {
+        if (item.children.length > 0 || Boolean(item.note.systemGroupType)) {
+          list.push(item.note);
+        }
+        if (item.children.length > 0) {
+          walk(item.children);
+        }
+      }
+    };
+    walk(tree);
+    return list;
+  }, [tree]);
+
+  const collapseAll = useCallback(() => {
+    if (expandableNodes.length === 0) return;
+    setCollapseMap((prev) => {
+      const next = { ...prev };
+      for (const n of expandableNodes) {
+        next[n.id] = true;
+      }
       return next;
     });
+  }, [expandableNodes]);
+
+  const expandAll = useCallback(() => {
+    if (expandableNodes.length === 0) return;
+    setCollapseMap((prev) => {
+      const next = { ...prev };
+      for (const n of expandableNodes) {
+        next[n.id] = false;
+      }
+      return next;
+    });
+  }, [expandableNodes]);
 
   const handleDragStart = useCallback((id: string, e: React.DragEvent) => {
     e.dataTransfer.setData('text/plain', id);
@@ -849,12 +958,9 @@ export function NoteListView() {
       const targetGroupStatus = GROUP_ID_TO_STATUS[targetNote.id];
       if (targetGroupStatus) {
         changeTodoStatus(draggedId, targetGroupStatus, true);
-        setCollapsed((prev) => {
-          if (!prev.has(targetId)) return prev;
-          const next = new Set(prev);
-          next.delete(targetId);
-          return next;
-        });
+        setCollapseMap((prev) =>
+          prev[targetId] === false ? prev : { ...prev, [targetId]: false }
+        );
         return;
       }
 
@@ -863,12 +969,9 @@ export function NoteListView() {
         return;
       }
       setParent(draggedId, targetId);
-      setCollapsed((prev) => {
-        if (!prev.has(targetId)) return prev;
-        const next = new Set(prev);
-        next.delete(targetId);
-        return next;
-      });
+      setCollapseMap((prev) =>
+        prev[targetId] === false ? prev : { ...prev, [targetId]: false }
+      );
     },
     [draggingId, notes, changeTodoStatus, setParent, hierarchy]
   );
@@ -912,7 +1015,21 @@ export function NoteListView() {
     }
     return (
       <ScrollArea h="100%" type="auto">
-        <Stack gap={6} p="xs">
+        <Stack gap={4} p="xs">
+          <Group justify="flex-end" gap={4} wrap="nowrap">
+            <Tooltip label={compactDensity ? '기본 2줄 보기로 전환' : '컴팩트 1줄 보기로 전환'}>
+              <Button
+                size="compact-xs"
+                variant={compactDensity ? 'light' : 'subtle'}
+                color={compactDensity ? 'blue' : 'gray'}
+                leftSection={compactDensity ? <IconList size={12} /> : <IconLayoutList size={12} />}
+                onClick={() => setCompactDensity((prev) => !prev)}
+                styles={{ root: { fontSize: 11, height: 22, paddingLeft: 6, paddingRight: 6 } }}
+              >
+                컴팩트 보기
+              </Button>
+            </Tooltip>
+          </Group>
           {selectedDate && (
             <Paper
               p="xs"
@@ -981,7 +1098,7 @@ export function NoteListView() {
                   background: active ? cfg.bg : 'var(--bn-card-bg)',
                 }}
                 onClick={() => select(n.id)}
-                py={8}
+                py={4}
                 px="xs"
               >
                 {/* 1줄: 제목 + 프로젝트/알람 배지 */}
@@ -1001,7 +1118,7 @@ export function NoteListView() {
                       <HighlightText text={n.title || '제목 없음'} tokens={searchTokens} />
                     </Text>
                     {!isSystemGroupNote(n) && GoogleDriveService.isNoteUnsynced(n) && (
-                      <Tooltip label="미동기화 노트 (Google Drive 동기화 완료 시 자동으로 표시가 사라집니다)">
+                      <Tooltip label="Google Drive에 아직 백업되지 않은 변경사항이 있습니다 (Drive 수동 백업 시 사라집니다)">
                         <Badge
                           size="xs"
                           variant="light"
@@ -1009,7 +1126,7 @@ export function NoteListView() {
                           leftSection={<IconCloudUpload size={10} />}
                           style={{ flexShrink: 0, paddingLeft: 4, paddingRight: 5 }}
                         >
-                          미동기화
+                          백업안됨
                         </Badge>
                       </Tooltip>
                     )}
@@ -1035,7 +1152,8 @@ export function NoteListView() {
                 </Group>
 
                 {/* 2줄: 작성일시와 상세내용/스니펫만 1줄로 표시 */}
-                <Group gap={6} wrap="nowrap" mt={4} style={{ minWidth: 0, overflow: 'hidden' }}>
+                {!compactDensity && (
+                <Group gap={6} wrap="nowrap" mt={2} style={{ minWidth: 0, overflow: 'hidden' }}>
                   <Text
                     size="xs"
                     style={{
@@ -1066,6 +1184,7 @@ export function NoteListView() {
                     );
                   })()}
                 </Group>
+                )}
               </Card>
             );
           })}
@@ -1089,15 +1208,60 @@ export function NoteListView() {
 
   return (
     <ScrollArea h="100%" type="auto">
-      <Stack gap={5} p="xs">
+      <Stack gap={4} p="xs">
+        <Group justify="space-between" align="center" gap={4} wrap="nowrap">
+          <Group gap={2} wrap="nowrap">
+            {expandableNodes.length > 0 && (
+              <>
+                <Tooltip label="모든 그룹·하위 노트 접기">
+                  <Button
+                    size="compact-xs"
+                    variant="subtle"
+                    color="gray"
+                    leftSection={<IconChevronsUp size={12} />}
+                    onClick={collapseAll}
+                    styles={{ root: { fontSize: 11, height: 22, paddingLeft: 6, paddingRight: 6 } }}
+                  >
+                    모두 접기
+                  </Button>
+                </Tooltip>
+                <Tooltip label="모든 그룹·하위 노트 펼치기">
+                  <Button
+                    size="compact-xs"
+                    variant="subtle"
+                    color="gray"
+                    leftSection={<IconChevronsDown size={12} />}
+                    onClick={expandAll}
+                    styles={{ root: { fontSize: 11, height: 22, paddingLeft: 6, paddingRight: 6 } }}
+                  >
+                    모두 펼치기
+                  </Button>
+                </Tooltip>
+              </>
+            )}
+          </Group>
+          <Tooltip label={compactDensity ? '기본 2줄 보기로 전환' : '컴팩트 1줄 보기로 전환'}>
+            <Button
+              size="compact-xs"
+              variant={compactDensity ? 'light' : 'subtle'}
+              color={compactDensity ? 'blue' : 'gray'}
+              leftSection={compactDensity ? <IconList size={12} /> : <IconLayoutList size={12} />}
+              onClick={() => setCompactDensity((prev) => !prev)}
+              styles={{ root: { fontSize: 11, height: 22, paddingLeft: 6, paddingRight: 6 } }}
+            >
+              컴팩트 보기
+            </Button>
+          </Tooltip>
+        </Group>
         {tree.map((node, i) => (
           <TreeRow
             key={node.note.id}
             node={node}
             depth={0}
             prevSibling={i > 0}
-            collapsed={collapsed}
+            isNodeCollapsed={isNodeCollapsed}
             onToggle={toggle}
+            compactDensity={compactDensity}
             draggingId={draggingId}
             dropTargetId={dropTargetId}
             onDragStart={handleDragStart}

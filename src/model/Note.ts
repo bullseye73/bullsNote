@@ -10,8 +10,8 @@ export interface Project {
   updatedAt: number;
 }
 
-/** 폴더(프로젝트) 계층 최대 깊이 (0: 대분류/루트, 1: 중분류, 2: 소분류 -> 최대 3단계) */
-export const MAX_PROJECT_DEPTH = 2;
+/** 폴더(프로젝트) 계층 최대 깊이 (0: 1단계/루트, 1: 2단계, 2: 3단계, 3: 4단계 -> 최대 4단계) */
+export const MAX_PROJECT_DEPTH = 3;
 
 export interface ProjectTreeNode {
   project: Project;
@@ -687,7 +687,7 @@ export function getProjectSubtreeHeight(projects: Project[], id: string): number
   return calc(id);
 }
 
-/** 프로젝트 상위 폴더 지정 가능 여부 검증 (순환 참조 및 최대 3단계 깊이 제한 검증) */
+/** 프로젝트 상위 폴더 지정 가능 여부 검증 (순환 참조 및 최대 4단계 깊이 제한 검증) */
 export function canSetProjectParent(
   projects: Project[],
   projectId: string | null,
@@ -708,7 +708,7 @@ export function canSetProjectParent(
   if (parentDepth + 1 + subtreeHeight > MAX_PROJECT_DEPTH) {
     return {
       allowed: false,
-      reason: '폴더 계층은 최대 3단계(대분류 → 중분류 → 소분류)까지만 만들 수 있습니다.',
+      reason: '폴더 계층은 최대 4단계까지만 만들 수 있습니다.',
     };
   }
   return { allowed: true };

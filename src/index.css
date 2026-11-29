@@ -78,16 +78,13 @@
 }
 
 .note-card-item .note-row-actions {
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.15s ease;
+  display: none !important;
 }
 
 .note-card-item:hover .note-row-actions,
 .note-card-item[data-active="true"] .note-row-actions,
 .note-card-item:focus-within .note-row-actions {
-  opacity: 1;
-  pointer-events: auto;
+  display: flex !important;
 }
 
 /* Sidebar Nav Item */
@@ -1447,8 +1444,7 @@ span.shiki,
 @media (hover: none), (max-width: 1080px) {
   /* 터치 기기 및 태블릿/모바일에서는 마우스 호버 없이도 노트/할일 우측 액션 버튼(+, ⋯) 상시 노출 */
   .note-card-item .note-row-actions {
-    opacity: 1 !important;
-    pointer-events: auto !important;
+    display: flex !important;
   }
 }
 

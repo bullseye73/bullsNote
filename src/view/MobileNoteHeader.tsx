@@ -210,7 +210,7 @@ export function MobileNoteHeader({
             </Text>
             {unsynced && (
               <Badge size="xs" variant="light" color="orange" leftSection={<IconCloudUpload size={10} />}>
-                미동기화
+                백업안됨
               </Badge>
             )}
             {activeReminder && (
