@@ -10,6 +10,7 @@ const { setupTray } = require('./tray');
 const { isAppUrl } = require('./app-origin');
 const { secureHandle } = require('./ipc-guard');
 const { startClipperBridge, stopClipperBridge, getClipperInfo } = require('./clipper-bridge');
+const { initUpdater } = require('./updater');
 
 const isDev = !app.isPackaged;
 app.name = 'BullsNote';
@@ -26,6 +27,7 @@ if (!gotTheLock) {
 let mainWindow = null;
 const noteWindows = new Map();
 let trayCtl = { tray: null, requestQuit: () => app.quit(), isQuitting: () => true };
+let updaterCtl = null;
 
 app.on('second-instance', () => {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -427,6 +429,18 @@ app.whenReady().then(() => {
 
   trayCtl = setupTray({ app }, () => mainWindow);
   createWindow();
+  updaterCtl = initUpdater({
+    app,
+    getMainWindow: () => mainWindow,
+    secureHandle,
+    shell,
+    onBeforeQuitForUpdate: () => {
+      if (trayCtl && typeof trayCtl.markQuitting === 'function') {
+        trayCtl.markQuitting();
+      }
+    },
+    packageJson,
+  });
   app.on('activate', () => {
     if (!mainWindow || mainWindow.isDestroyed()) {
       createWindow();
@@ -442,6 +456,9 @@ app.whenReady().then(() => {
 app.on('before-quit', () => {
   if (trayCtl && typeof trayCtl.markQuitting === 'function') {
     trayCtl.markQuitting();
+  }
+  if (updaterCtl && typeof updaterCtl.dispose === 'function') {
+    updaterCtl.dispose();
   }
   stopClipperBridge().catch(() => {});
   closeAllNoteWindows();

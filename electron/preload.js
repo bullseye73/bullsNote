@@ -63,4 +63,15 @@ contextBridge.exposeInMainWorld('bullsNote', {
       return () => ipcRenderer.removeListener('clipper:incoming', handler);
     },
   },
+  updater: {
+    getState: () => ipcRenderer.invoke('updater:getState'),
+    checkForUpdates: () => ipcRenderer.invoke('updater:checkForUpdates'),
+    quitAndInstall: () => ipcRenderer.invoke('updater:quitAndInstall'),
+    openReleasePage: (url) => ipcRenderer.invoke('updater:openReleasePage', url),
+    onStatus: (callback) => {
+      const handler = (_event, payload) => callback(payload);
+      ipcRenderer.on('updater:status', handler);
+      return () => ipcRenderer.removeListener('updater:status', handler);
+    },
+  },
 });

@@ -111,6 +111,40 @@ export interface ClipperApi {
   onClip(callback: (payload: ClipperPayload) => void): () => void;
 }
 
+export type UpdaterStatus =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'downloading'
+  | 'downloaded'
+  | 'not-available'
+  | 'error'
+  | 'fallback-dmg';
+
+export interface UpdaterState {
+  status: UpdaterStatus;
+  currentVersion: string;
+  isPackaged: boolean;
+  platform: string;
+  version?: string;
+  percent?: number;
+  bytesPerSecond?: number;
+  transferred?: number;
+  total?: number;
+  releaseNotes?: string;
+  releaseUrl?: string;
+  downloadUrl?: string;
+  message?: string;
+}
+
+export interface UpdaterApi {
+  getState(): Promise<UpdaterState>;
+  checkForUpdates(): Promise<UpdaterState>;
+  quitAndInstall(): Promise<{ success: boolean; fallback?: boolean; url?: string; reason?: string; error?: string }>;
+  openReleasePage(url?: string): Promise<{ success: boolean; url?: string; error?: string }>;
+  onStatus(callback: (state: UpdaterState) => void): () => void;
+}
+
 declare global {
   interface Window {
     bullsNote?: {
@@ -124,6 +158,7 @@ declare global {
       googleAuth?: GoogleAuthApi;
       mcp?: McpApi;
       clipper?: ClipperApi;
+      updater?: UpdaterApi;
     };
   }
 }

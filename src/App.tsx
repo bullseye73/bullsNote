@@ -63,6 +63,7 @@ import { QuickSearchModal } from './view/QuickSearchModal';
 import { GeminiAiModal } from './view/GeminiAiModal';
 import { SortMenu } from './view/SortMenu';
 import { ResizeSplitter, useResizable } from './view/ResizeSplitter';
+import { UpdateModal, triggerManualUpdateCheck } from './view/UpdateModal';
 
 const theme = createTheme({
   primaryColor: 'blue',
@@ -806,15 +807,31 @@ function Shell() {
             <Text fw={700} size="xs" style={{ letterSpacing: '-0.3px' }}>
               BullsNote
             </Text>
-            <Badge
-              size="xs"
-              variant="subtle"
-              color="gray"
-              radius="sm"
-              style={{ fontSize: 10, padding: '0 5px', height: 16 }}
-            >
-              v{APP_VERSION}
-            </Badge>
+            {bullsNoteBridge && typeof window !== 'undefined' && window.bullsNote?.updater ? (
+              <Tooltip label="클릭하여 업데이트 확인">
+                <Badge
+                  size="xs"
+                  variant="subtle"
+                  color="gray"
+                  radius="sm"
+                  className="titlebar-no-drag"
+                  onClick={() => triggerManualUpdateCheck()}
+                  style={{ fontSize: 10, padding: '0 5px', height: 16, cursor: 'pointer' }}
+                >
+                  v{APP_VERSION}
+                </Badge>
+              </Tooltip>
+            ) : (
+              <Badge
+                size="xs"
+                variant="subtle"
+                color="gray"
+                radius="sm"
+                style={{ fontSize: 10, padding: '0 5px', height: 16 }}
+              >
+                v{APP_VERSION}
+              </Badge>
+            )}
           </Group>
 
           {/* 현재 폴더 / 노트 컨텍스트 브레드크럼 */}
@@ -1029,6 +1046,7 @@ export default function App() {
         <NotesProvider>
           <Shell />
           {!isPopout && <AlarmModal />}
+          {!isPopout && <UpdateModal />}
         </NotesProvider>
       </MantineProvider>
     </>

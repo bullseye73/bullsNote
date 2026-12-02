@@ -225,7 +225,9 @@ VITE_GOOGLE_CLIENT_SECRET=<데스크톱 앱 클라이언트 보안 비밀>
 
 ### 릴리스 (GitHub Actions)
 
-`v`로 시작하는 태그를 올리면 `.github/workflows/release.yml`이 세 OS용 설치 파일을 만들어 GitHub Release에 올립니다.
+`v`로 시작하는 태그를 올리면 `.github/workflows/release.yml`이 세 OS용 설치 파일과 자동 업데이트 메타데이터(`*.yml`, `*.blockmap`)를 만들어 GitHub Release에 올립니다.
+
+데스크톱 앱은 실행 후 백그라운드에서 새 버전을 자동 확인·다운로드(`electron/updater.js`)하고, 준비가 끝나면 재시작 확인 팝업(`UpdateModal`)을 띄웁니다. 타이틀바의 버전 배지(`v...`)를 클릭해 수동으로 확인할 수도 있으며, 미서명 macOS 빌드에서는 GitHub Releases `.dmg` 다운로드 안내로 폴백합니다.
 
 ```bash
 npm version minor
@@ -309,10 +311,11 @@ flowchart LR
         Bridge["clipper-bridge.js\n(127.0.0.1:41905 HTTP)"]
         AuthIPC["google-auth-ipc.js\n(PKCE Loopback OAuth)"]
         PrintIPC["print-ipc.js\n(Offscreen PDF/Print)"]
+        Updater["updater.js\n(electron-updater · macOS 폴백)"]
     end
 
     subgraph App["BullsNote MVC (src/)"]
-        View["View (src/view/)\nLoginView · SupabaseAccountModal\nToday · Todos · NoteEditorView"]
+        View["View (src/view/)\nLoginView · SupabaseAccountModal · UpdateModal\nToday · Todos · NoteEditorView"]
         Ctrl["Controller (src/controller/)\nNotesController (primarySyncEngine · 상태 · 히스토리)"]
         Model["Model (src/model/)\nSupabaseService · exportUtils · Note/Todo\ncodeHighlight · mermaidService · FileVault"]
     end
@@ -346,10 +349,10 @@ src/
                 파일 볼트 형식, 코드 강조(codeHighlight) · Mermaid 다이어그램(mermaidService, mermaidSlashMenu)
     __tests__/  Vitest 단위 테스트
   controller/   NotesController.tsx — 앱 상태·동작, primarySyncEngine('supabase' | 'local') 오케스트레이션
-  view/         화면 — LoginView, SupabaseAccountModal, 오늘, 할일(목록·보드·타임라인),
+  view/         화면 — LoginView, SupabaseAccountModal, UpdateModal, 오늘, 할일(목록·보드·타임라인),
                 노트 에디터(NoteEditorView · EditorToolbar)·댓글(NoteCommentsView), 사이드바, 모바일 화면
 electron/       데스크톱 셸 — 메인·독립 창, 트레이, 저장 폴더, PKCE 루프백 인증(google-auth-ipc.js),
-                오프스크린 노트 PDF/인쇄(print-ipc.js), MCP 등록, 로컬 클리퍼 브리지(clipper-bridge.js)
+                오프스크린 노트 PDF/인쇄(print-ipc.js), 자동 업데이트(updater.js), MCP 등록, 로컬 클리퍼 브리지(clipper-bridge.js)
   mcp/          MCP 서버 (의존성 없는 stdio 서버)
 supabase/
   schema.sql    bullsnote_notes · bullsnote_projects · bullsnote_settings 테이블 및 RLS 정책

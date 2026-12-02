@@ -98,6 +98,8 @@ jobs:
             release/*.zip
             release/*.AppImage
             release/*.deb
+            release/*.yml
+            release/*.blockmap
           if-no-files-found: warn
 
   publish:
@@ -141,5 +143,7 @@ jobs:
             dist-binaries/*.zip
             dist-binaries/*.AppImage
             dist-binaries/*.deb
+            dist-binaries/*.yml
+            dist-binaries/*.blockmap
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
