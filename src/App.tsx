@@ -227,6 +227,10 @@ function Shell() {
     openQuickCapture,
     openPlannerView,
     closePlannerView,
+    unreadNoteCount,
+    unreadTaskCount,
+    totalUnreadCount,
+    markAllAsRead,
   } = useNotes();
 
   // 모바일/태블릿 뷰 전환 이벤트 수신 (노트 클릭 시 에디터 전환, 폴더 클릭 시 목록 전환)
@@ -474,6 +478,17 @@ function Shell() {
               <Badge size="xs" variant="light" color="blue" radius="sm" style={{ maxWidth: 140 }}>
                 {contextLabel}
               </Badge>
+              {totalUnreadCount > 0 && (
+                <Button
+                  size="compact-xs"
+                  variant="light"
+                  color="red"
+                  onClick={markAllAsRead}
+                  styles={{ root: { fontSize: 10.5, height: 22, paddingLeft: 6, paddingRight: 6, flexShrink: 0 } }}
+                >
+                  모두 읽음 ({totalUnreadCount})
+                </Button>
+              )}
             </Group>
 
             <Group gap={6} wrap="nowrap">
@@ -612,7 +627,29 @@ function Shell() {
                     : 'var(--bn-text-muted)',
               }}
             >
-              <IconNotes size={19} />
+              <Box style={{ position: 'relative', display: 'inline-flex' }}>
+                <IconNotes size={19} />
+                {unreadNoteCount > 0 && (
+                  <Badge
+                    size="xs"
+                    variant="filled"
+                    color="red"
+                    circle
+                    style={{
+                      position: 'absolute',
+                      top: -5,
+                      right: -10,
+                      minWidth: 15,
+                      height: 15,
+                      padding: '0 3px',
+                      fontSize: 9,
+                      lineHeight: '15px',
+                    }}
+                  >
+                    {unreadNoteCount > 99 ? '99+' : unreadNoteCount}
+                  </Badge>
+                )}
+              </Box>
               <Text size="10px" fw={mobilePane === 'list' && !isTodoBoard && !plannerViewActive ? 700 : 500}>
                 노트목록
               </Text>
@@ -638,7 +675,29 @@ function Shell() {
                     : 'var(--bn-text-muted)',
               }}
             >
-              <IconChecklist size={19} />
+              <Box style={{ position: 'relative', display: 'inline-flex' }}>
+                <IconChecklist size={19} />
+                {unreadTaskCount > 0 && (
+                  <Badge
+                    size="xs"
+                    variant="filled"
+                    color="red"
+                    circle
+                    style={{
+                      position: 'absolute',
+                      top: -5,
+                      right: -10,
+                      minWidth: 15,
+                      height: 15,
+                      padding: '0 3px',
+                      fontSize: 9,
+                      lineHeight: '15px',
+                    }}
+                  >
+                    {unreadTaskCount > 99 ? '99+' : unreadTaskCount}
+                  </Badge>
+                )}
+              </Box>
               <Text size="10px" fw={mobilePane === 'list' && isTodoBoard && !plannerViewActive ? 700 : 500}>
                 할일관리
               </Text>

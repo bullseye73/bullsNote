@@ -145,6 +145,10 @@ export interface UpdaterApi {
   onStatus(callback: (state: UpdaterState) => void): () => void;
 }
 
+export interface BadgeApi {
+  setCount(count: number): Promise<boolean>;
+}
+
 declare global {
   interface Window {
     bullsNote?: {
@@ -159,6 +163,7 @@ declare global {
       mcp?: McpApi;
       clipper?: ClipperApi;
       updater?: UpdaterApi;
+      badge?: BadgeApi;
     };
   }
 }

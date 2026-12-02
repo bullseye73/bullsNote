@@ -1,5 +1,5 @@
 // VIEW: 할일 화면 — 보기 전환(목록 / 보드 / 타임라인), 인라인 할일 추가, 필터
-import { ActionIcon, Box, Button, Group, ScrollArea, SegmentedControl, Stack, Text, TextInput, Tooltip } from '@mantine/core';
+import { ActionIcon, Badge, Box, Button, Group, ScrollArea, SegmentedControl, Stack, Text, TextInput, Tooltip } from '@mantine/core';
 import { IconPencil, IconPlus, IconRotateClockwise, IconTrash } from '@tabler/icons-react';
 import { useMemo, useRef, useState } from 'react';
 import { useNotes, type TodoViewMode } from '../../controller/NotesController';
@@ -45,6 +45,10 @@ export function TodosView() {
     resetTodoStatusLabels,
     addCustomTodoStatus,
     deleteCustomTodoStatus,
+    unreadTaskIds,
+    unreadTaskCount,
+    markTaskAsRead,
+    markAllAsRead,
   } = useNotes();
   const tasks = useTaskItems();
   const [filter, setFilterState] = useState<TaskFilter>(loadFilter);
@@ -119,8 +123,15 @@ export function TodosView() {
       key={item.note.id}
       item={item}
       sourceTitle={tasks.sourceTitleOf(item)}
-      onOpen={tasks.openDetail}
-      onToggleDone={tasks.toggleDone}
+      isUnread={unreadTaskIds.has(item.note.id)}
+      onOpen={(noteId) => {
+        markTaskAsRead(noteId);
+        tasks.openDetail(noteId);
+      }}
+      onToggleDone={(noteId, done) => {
+        markTaskAsRead(noteId);
+        tasks.toggleDone(noteId, done);
+      }}
       onOpenSource={tasks.openSource}
       highlightOverdue
       draggable={enableDrag}
@@ -167,9 +178,21 @@ export function TodosView() {
         style={{ borderBottom: '1px solid var(--bn-border-subtle)', flexShrink: 0 }}
       >
         <Group justify="space-between" wrap="nowrap">
-          <Text fw={700} fz={20} style={{ letterSpacing: '-0.3px' }}>
-            할일
-          </Text>
+          <Group gap={8} wrap="nowrap">
+            <Text fw={700} fz={20} style={{ letterSpacing: '-0.3px' }}>
+              할일
+            </Text>
+            {unreadTaskCount > 0 && (
+              <Group gap={6} wrap="nowrap">
+                <Badge size="sm" variant="filled" color="red" radius="xl">
+                  NEW {unreadTaskCount}
+                </Badge>
+                <Button size="compact-xs" variant="light" color="red" onClick={markAllAsRead}>
+                  모두 읽음
+                </Button>
+              </Group>
+            )}
+          </Group>
           <Group gap={8} wrap="nowrap">
             {todoViewMode === 'board' && hasCustomLabels && (
               <Tooltip label="상태 이름을 기본값으로 복원">

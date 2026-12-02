@@ -74,4 +74,7 @@ contextBridge.exposeInMainWorld('bullsNote', {
       return () => ipcRenderer.removeListener('updater:status', handler);
     },
   },
+  badge: {
+    setCount: (count) => ipcRenderer.invoke('badge:setCount', count),
+  },
 });

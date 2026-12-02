@@ -454,7 +454,7 @@ function TreeRow({
   onDragEnd: () => void;
   descendantCounts: Map<string, number>;
 }) {
-  const { selectedId, select, notes, changeTodoStatus } = useNotes();
+  const { selectedId, select, notes, changeTodoStatus, unreadNoteIds, unreadTaskIds } = useNotes();
   const scheme = useComputedColorScheme('light', { getInitialValueInEffect: true });
   const isDark = scheme === 'dark';
 
@@ -615,6 +615,17 @@ function TreeRow({
             >
               {n.title || '제목 없음'}
             </Text>
+            {!isSystemGroup && (unreadNoteIds.has(n.id) || unreadTaskIds.has(n.id)) && (
+              <Badge
+                size="xs"
+                variant="filled"
+                color="red"
+                radius="sm"
+                style={{ flexShrink: 0, paddingLeft: 4, paddingRight: 4 }}
+              >
+                NEW
+              </Badge>
+            )}
             {n.pinned && !isSystemGroup && (
               <IconPin
                 size={12}
@@ -817,6 +828,8 @@ export function NoteListView() {
     searchScope,
     changeTodoStatus,
     setParent,
+    unreadNoteIds,
+    unreadTaskIds,
   } = useNotes();
   const [collapseMap, setCollapseMap] = useState<Record<string, boolean>>(() => {
     try {
@@ -1117,6 +1130,17 @@ export function NoteListView() {
                     >
                       <HighlightText text={n.title || '제목 없음'} tokens={searchTokens} />
                     </Text>
+                    {!isSystemGroupNote(n) && (unreadNoteIds.has(n.id) || unreadTaskIds.has(n.id)) && (
+                      <Badge
+                        size="xs"
+                        variant="filled"
+                        color="red"
+                        radius="sm"
+                        style={{ flexShrink: 0, paddingLeft: 4, paddingRight: 4 }}
+                      >
+                        NEW
+                      </Badge>
+                    )}
                     {!isSystemGroupNote(n) && GoogleDriveService.isNoteUnsynced(n) && (
                       <Tooltip label="Google Drive에 아직 백업되지 않은 변경사항이 있습니다 (Drive 수동 백업 시 사라집니다)">
                         <Badge

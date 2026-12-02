@@ -82,6 +82,16 @@ import { appendToDailyMemo, buildDailyNoteBlocks, isDailyNoteProject, writeDaily
 import { parseQuickCapture, toTaskParams } from '../model/QuickCaptureParser';
 import { buildTaskItems, getTodayBoard } from '../model/TaskQueryService';
 import {
+  UnreadBadgeState,
+  loadUnreadBadgeState,
+  saveUnreadBadgeState,
+  reconcileUnreadBadgeState,
+  markNoteAsReadInState,
+  markTaskAsReadInState,
+  markAllAsReadInState,
+  syncAppBadge,
+} from '../model/UnreadBadgeService';
+import {
   CustomHoliday,
   SchedulePatchInput,
   buildDueDateMorningReminder,
@@ -252,6 +262,16 @@ export interface NotesState {
   quickCaptureInitialText: string;
   /** 사용자 지정 공휴일/휴무일 목록 */
   customHolidays: CustomHoliday[];
+  /** 미확인(신규) 노트 ID 집합 */
+  unreadNoteIds: Set<string>;
+  /** 미확인(신규) 할일 ID 집합 */
+  unreadTaskIds: Set<string>;
+  /** 미확인 노트 갯수 */
+  unreadNoteCount: number;
+  /** 미확인 할일 갯수 */
+  unreadTaskCount: number;
+  /** 전체 미확인 갯수 (노트 + 할일) */
+  totalUnreadCount: number;
 }
 
 export interface NotesActions {
@@ -366,6 +386,9 @@ export interface NotesActions {
   openNoteInNewWindow(noteId: string): void;
   openQuickCapture(initialText?: string): void;
   closeQuickCapture(): void;
+  markNoteAsRead(id: string): void;
+  markTaskAsRead(id: string): void;
+  markAllAsRead(): void;
   updateTaskSchedule(
     noteId: string,
     patch: SchedulePatchInput,
@@ -527,6 +550,45 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
   const searchTokens = useMemo(() => parseSearchQuery(search).tokens, [search]);
 
   const [activeTag, setActiveTag] = useState<string | null>(null);
+  const [unreadBadgeState, setUnreadBadgeState] = useState<UnreadBadgeState>(() => loadUnreadBadgeState());
+
+  const markNoteAsRead = useCallback((id: string) => {
+    if (!id) return;
+    setUnreadBadgeState((prev) => {
+      const next = markNoteAsReadInState(prev, id);
+      if (next !== prev) saveUnreadBadgeState(next);
+      return next;
+    });
+  }, []);
+
+  const markTaskAsRead = useCallback((id: string) => {
+    if (!id) return;
+    setUnreadBadgeState((prev) => {
+      const next = markTaskAsReadInState(prev, id);
+      if (next !== prev) saveUnreadBadgeState(next);
+      return next;
+    });
+  }, []);
+
+  const markAllAsRead = useCallback(() => {
+    setUnreadBadgeState((prev) => {
+      const next = markAllAsReadInState(prev);
+      if (next !== prev) saveUnreadBadgeState(next);
+      return next;
+    });
+  }, []);
+
+  const unreadNoteIds = useMemo(
+    () => new Set(unreadBadgeState.unreadNoteIds),
+    [unreadBadgeState.unreadNoteIds],
+  );
+  const unreadTaskIds = useMemo(
+    () => new Set(unreadBadgeState.unreadTaskIds),
+    [unreadBadgeState.unreadTaskIds],
+  );
+  const unreadNoteCount = unreadBadgeState.unreadNoteIds.length;
+  const unreadTaskCount = unreadBadgeState.unreadTaskIds.length;
+  const totalUnreadCount = unreadNoteCount + unreadTaskCount;
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [showFavoriteOnly, setShowFavoriteOnly] = useState(false);
   // 앱을 열면 오늘 대시보드부터 (스펙 1장 성공 기준)
@@ -1180,6 +1242,33 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     selectedIdRef.current = selectedId;
   }, [selectedId]);
 
+  // 신규(미확인) 노트/할일 추적 및 PWA/Electron 앱 아이콘 뱃지 동기화
+  useEffect(() => {
+    if (isPopoutWindow) return;
+    const regularNoteIds: string[] = [];
+    const todoTaskIds: string[] = [];
+    for (const n of notes) {
+      if (isSystemGroupNote(n)) continue;
+      if (n.projectId === TODO_PROJECT_ID) {
+        todoTaskIds.push(n.id);
+      } else {
+        regularNoteIds.push(n.id);
+      }
+    }
+    setUnreadBadgeState((prev) => {
+      const next = reconcileUnreadBadgeState(prev, regularNoteIds, todoTaskIds, {
+        activeNoteId: selectedIdRef.current,
+      });
+      if (next !== prev) saveUnreadBadgeState(next);
+      return next;
+    });
+  }, [notes, isPopoutWindow]);
+
+  useEffect(() => {
+    if (isPopoutWindow) return;
+    syncAppBadge(totalUnreadCount);
+  }, [totalUnreadCount, isPopoutWindow]);
+
   const pollExternal = useCallback(async () => {
     const vault = getVault();
     if (!vault) return;
@@ -1391,10 +1480,14 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       }
     }
     setSelectedId(id);
+    if (id) {
+      selectedIdRef.current = id;
+      markNoteAsRead(id);
+    }
     if (id && typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('bullsnote:mobile-open-editor'));
     }
-  }, []);
+  }, [markNoteAsRead]);
 
   const openNote = useCallback(
     (id: string) => {
@@ -1674,14 +1767,16 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         todoMeta: todoStatus ? { status: todoStatus } : undefined,
       });
       setNotes((prev) => [n, ...prev]);
+      selectedIdRef.current = n.id;
       setSelectedId(n.id);
+      markNoteAsRead(n.id);
       queueNoteSync(n);
       broadcastNoteUpsert(n);
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('bullsnote:mobile-open-editor'));
       }
     },
-    [selectedProjectId, notes, queueNoteSync, broadcastNoteUpsert],
+    [selectedProjectId, notes, queueNoteSync, broadcastNoteUpsert, markNoteAsRead],
   );
 
   const duplicate = useCallback(
@@ -3190,6 +3285,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
 
   const changeTodoStatus = useCallback(
     (todoNoteId: string, newStatus: TodoStatus, moveToGroupRoot = false) => {
+      markTaskAsRead(todoNoteId);
       setNotes((prev) => {
         const todoNote = prev.find((n) => n.id === todoNoteId);
         if (!todoNote) return prev;
@@ -4033,7 +4129,15 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       openNoteInNewWindow,
       openQuickCapture,
       closeQuickCapture,
+      markNoteAsRead,
+      markTaskAsRead,
+      markAllAsRead,
       customHolidays,
+      unreadNoteIds,
+      unreadTaskIds,
+      unreadNoteCount,
+      unreadTaskCount,
+      totalUnreadCount,
       openPlannerView,
       closePlannerView,
       updateTaskSchedule,
@@ -4184,7 +4288,15 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       openNoteInNewWindow,
       openQuickCapture,
       closeQuickCapture,
+      markNoteAsRead,
+      markTaskAsRead,
+      markAllAsRead,
       customHolidays,
+      unreadNoteIds,
+      unreadTaskIds,
+      unreadNoteCount,
+      unreadTaskCount,
+      totalUnreadCount,
       openPlannerView,
       closePlannerView,
       updateTaskSchedule,

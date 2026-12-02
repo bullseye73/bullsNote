@@ -110,6 +110,7 @@ BullsNote는 **노트와 할일, 두 기둥**으로 이루어진 개인 지식�
 - **날짜 넣기:** `@오늘`, `@내일`처럼 쓰면 날짜가 들어갑니다.
 - **목차:** 오른쪽 가장자리의 얇은 막대에 마우스를 올리면(모바일은 탭) 제목 목록이 펼쳐집니다. 본문을 가리지 않습니다.
 - **정리:** 폴더 · 하위 노트(트리) · 고정 · 즐겨찾기 · 7가지 색상 라벨로 정리합니다. 본문의 `#태그`는 자동으로 모입니다.
+- **신규 · 미확인 뱃지 (`UnreadBadgeService`):** 동기화·외부 유입으로 새로 추가된 노트와 할일은 사이드바·모바일 탭의 미확인 카운트 뱃지와 항목별 `NEW` 뱃지로 표시됩니다. 항목을 열면 개별 읽음 처리되며 "모두 읽음" 버튼으로 일괄 해제할 수 있고, PWA Badging API(`navigator.setAppBadge`)·브라우저 탭 제목·Electron OS 앱 아이콘 뱃지(`badge:setCount`)에도 총 미확인 갯수가 실시간 동기화됩니다.
 - **댓글 · 답글(스레드):** 노트 하단에 댓글과 1단계 하위 답글을 달고, 수정·삭제·해결됨 표시 및 미해결 필터링을 할 수 있습니다. 댓글 내용은 노트 검색에도 포함됩니다.
 - **독립 창에서 편집:** 에디터 상단 버튼 또는 노트 목록 `⋯` 메뉴의 "새 창에서 열기"로 노트를 별도 창에 띄워 나란히 보며 편집할 수 있습니다. 메인 창과 독립 창 간 변경·삭제 내용은 실시간으로 동기화됩니다.
 - **편집 히스토리:** 최대 30개까지 자동으로 저장하고, 한 번에 되돌릴 수 있습니다.
@@ -346,13 +347,13 @@ src/
   model/        규칙과 저장 — 노트·할일·플래너 규칙, 빠른 입력 해석, Daily Note, 오늘 브리핑,
                 SupabaseService(Auth·RLS 클라우드 동기화), exportUtils(단독 노트 HTML·PDF/인쇄),
                 Google Drive(수동 백업/가져오기)·Calendar·Tasks, 창 간 동기화(NoteWindowSync),
-                파일 볼트 형식, 코드 강조(codeHighlight) · Mermaid 다이어그램(mermaidService, mermaidSlashMenu)
+                미확인 뱃지 추적(UnreadBadgeService), 파일 볼트 형식, 코드 강조(codeHighlight) · Mermaid 다이어그램(mermaidService, mermaidSlashMenu)
     __tests__/  Vitest 단위 테스트
   controller/   NotesController.tsx — 앱 상태·동작, primarySyncEngine('supabase' | 'local') 오케스트레이션
   view/         화면 — LoginView, SupabaseAccountModal, UpdateModal, 오늘, 할일(목록·보드·타임라인),
                 노트 에디터(NoteEditorView · EditorToolbar)·댓글(NoteCommentsView), 사이드바, 모바일 화면
 electron/       데스크톱 셸 — 메인·독립 창, 트레이, 저장 폴더, PKCE 루프백 인증(google-auth-ipc.js),
-                오프스크린 노트 PDF/인쇄(print-ipc.js), 자동 업데이트(updater.js), MCP 등록, 로컬 클리퍼 브리지(clipper-bridge.js)
+                오프스크린 노트 PDF/인쇄(print-ipc.js), 자동 업데이트(updater.js), 앱 뱃지(badge:setCount), MCP 등록, 로컬 클리퍼 브리지(clipper-bridge.js)
   mcp/          MCP 서버 (의존성 없는 stdio 서버)
 supabase/
   schema.sql    bullsnote_notes · bullsnote_projects · bullsnote_settings 테이블 및 RLS 정책

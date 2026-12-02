@@ -23,6 +23,7 @@ const STATUS_ICON: Record<BuiltinTodoStatus, React.ReactNode> = {
 interface TaskCardProps {
   item: TaskItem;
   sourceTitle?: string | null;
+  isUnread?: boolean;
   onOpen: (noteId: string) => void;
   onToggleDone: (noteId: string, done: boolean) => void;
   onOpenSource?: (sourceNoteId: string) => void;
@@ -38,6 +39,7 @@ interface TaskCardProps {
 export function TaskCard({
   item,
   sourceTitle,
+  isUnread = false,
   onOpen,
   onToggleDone,
   onOpenSource,
@@ -99,6 +101,11 @@ export function TaskCard({
             >
               {note.title || '제목 없음'}
             </Text>
+            {isUnread && (
+              <Badge size="xs" variant="filled" color="red" radius="sm" style={{ flexShrink: 0, paddingLeft: 4, paddingRight: 4 }}>
+                NEW
+              </Badge>
+            )}
             {badge && (
               <Badge size="sm" variant={overdue ? 'filled' : 'light'} color={badge.color} style={{ flexShrink: 0 }}>
                 {badge.label}

@@ -148,6 +148,10 @@ export function SidebarView({ onOpenGoogleSyncModal: _onOpenGoogleSyncModal }: S
       workspaceView,
     openToday,
     openTodos,
+    unreadNoteCount,
+    unreadTaskCount,
+    totalUnreadCount,
+    markAllAsRead,
     openQuickCapture,
 } = useNotes();
   const isPhone = Boolean(useMediaQuery('(max-width: 767px)'));
@@ -572,9 +576,18 @@ export function SidebarView({ onOpenGoogleSyncModal: _onOpenGoogleSyncModal }: S
             openTodos();
           }}
           rightSection={
-            <Badge size="xs" variant={workspaceView === 'todos' ? 'filled' : 'subtle'} color={workspaceView === 'todos' ? 'blue' : 'gray'}>
-              {activeTodoCount}
-            </Badge>
+            <Group gap={4} wrap="nowrap">
+              {unreadTaskCount > 0 && (
+                <Tooltip label={`미확인 신규 할일 ${unreadTaskCount}개`}>
+                  <Badge size="xs" variant="filled" color="red" radius="xl">
+                    +{unreadTaskCount}
+                  </Badge>
+                </Tooltip>
+              )}
+              <Badge size="xs" variant={workspaceView === 'todos' ? 'filled' : 'subtle'} color={workspaceView === 'todos' ? 'blue' : 'gray'}>
+                {activeTodoCount}
+              </Badge>
+            </Group>
           }
           styles={{
             root: { borderRadius: 8, padding: '6px 8px' },
@@ -588,9 +601,31 @@ export function SidebarView({ onOpenGoogleSyncModal: _onOpenGoogleSyncModal }: S
 
       {/* 노트 영역 */}
       <Stack gap={2}>
-        <Text size="11px" fw={600} c="dimmed" px={8}>
-          노트
-        </Text>
+        <Group justify="space-between" align="center" px={8} wrap="nowrap">
+          <Group gap={5} wrap="nowrap">
+            <Text size="11px" fw={600} c="dimmed">
+              노트
+            </Text>
+            {unreadNoteCount > 0 && (
+              <Tooltip label={`미확인 신규 노트 ${unreadNoteCount}개`}>
+                <Badge size="xs" variant="filled" color="red" radius="xl">
+                  +{unreadNoteCount}
+                </Badge>
+              </Tooltip>
+            )}
+          </Group>
+          {totalUnreadCount > 0 && (
+            <Button
+              size="compact-xs"
+              variant="subtle"
+              color="red"
+              onClick={markAllAsRead}
+              styles={{ root: { fontSize: 10.5, height: 18, paddingLeft: 5, paddingRight: 5 } }}
+            >
+              모두 읽음
+            </Button>
+          )}
+        </Group>
         <NavLink
           label="즐겨찾기"
           leftSection={<IconStar size={15} color="var(--mantine-color-yellow-5)" />}

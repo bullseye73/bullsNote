@@ -30,7 +30,7 @@ function SectionTitle({ children }: { children: React.ReactNode }) {
 }
 
 export function TodayView() {
-  const { openQuickCapture, projects } = useNotes();
+  const { openQuickCapture, projects, unreadTaskIds, markTaskAsRead } = useNotes();
   const tasks = useTaskItems();
 
   // 보고 있는 날짜: 실제 오늘을 보고 있었다면 자정에 새 오늘로 따라간다
@@ -175,8 +175,15 @@ export function TodayView() {
                     key={item.note.id}
                     item={item}
                     sourceTitle={tasks.sourceTitleOf(item)}
-                    onOpen={tasks.openDetail}
-                    onToggleDone={tasks.toggleDone}
+                    isUnread={unreadTaskIds.has(item.note.id)}
+                    onOpen={(noteId) => {
+                      markTaskAsRead(noteId);
+                      tasks.openDetail(noteId);
+                    }}
+                    onToggleDone={(noteId, done) => {
+                      markTaskAsRead(noteId);
+                      tasks.toggleDone(noteId, done);
+                    }}
                     onOpenSource={tasks.openSource}
                     highlightOverdue
                   />
@@ -194,8 +201,15 @@ export function TodayView() {
                       key={item.note.id}
                       item={item}
                       sourceTitle={tasks.sourceTitleOf(item)}
-                      onOpen={tasks.openDetail}
-                      onToggleDone={tasks.toggleDone}
+                      isUnread={unreadTaskIds.has(item.note.id)}
+                      onOpen={(noteId) => {
+                        markTaskAsRead(noteId);
+                        tasks.openDetail(noteId);
+                      }}
+                      onToggleDone={(noteId, done) => {
+                        markTaskAsRead(noteId);
+                        tasks.toggleDone(noteId, done);
+                      }}
                       onOpenSource={tasks.openSource}
                     />
                   ))}

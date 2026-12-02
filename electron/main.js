@@ -378,6 +378,21 @@ app.whenReady().then(() => {
     return true;
   });
 
+  secureHandle('badge:setCount', (_event, count) => {
+    const safeCount = Number.isFinite(Number(count)) ? Math.max(0, Math.floor(Number(count))) : 0;
+    try {
+      if (typeof app.setBadgeCount === 'function') {
+        app.setBadgeCount(safeCount);
+      }
+      if (process.platform === 'darwin' && app.dock && typeof app.dock.setBadge === 'function') {
+        app.dock.setBadge(safeCount > 0 ? String(safeCount) : '');
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
   secureHandle('window:openNoteWindow', (_event, noteId) => {
     if (typeof noteId !== 'string' || !noteId.trim()) {
       return { success: false, error: '유효하지 않은 노트 ID입니다.' };
