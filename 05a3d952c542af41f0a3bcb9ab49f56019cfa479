@@ -1,0 +1,43 @@
+# [코드리뷰][bullsNote] feat: 신규 노트·할일 미확인 뱃지 및 OS/PWA 앱 뱃지 연동 구현 (05a3d95)
+
+- **저장소**: `bullsNote`
+- **커밋**: `05a3d95`
+- **작성자**: Jeong Chang-Hun
+- **일시**: 2026-12-02 22:30:47
+
+---
+
+### 1. 변경 요약
+- **신규 미확인 뱃지 시스템 도입**: 클라우드 동기화나 외부 유입(클리퍼 등)으로 추가된 노트 및 할일을 추적하기 위해 `UnreadBadgeService`를 신설하고, 사이드바, 모바일 하단 탭, 개별 항목에 `NEW` 태그와 미확인 카운트 뱃지 및 "모두 읽음" 기능을 구현했습니다.
+- **멀티 플랫폼 뱃지 연동**: PWA Badging API(`navigator.setAppBadge`), 브라우저 탭 타이틀(`(N)` 카운트 접두사), Electron OS 도크/앱 아이콘(`badge:setCount` IPC)을 통합 동기화하도록 처리했습니다.
+- **문서화 및 단위 테스트 보강**: 기존 데이터가 모두 미확인으로 뜨지 않도록 baseline 초기화 로직을 반영하고, 이에 대한 단위 테스트(`UnreadBadgeService.test.ts`)와 아키텍처 문서(`DESIGN.md`, `README.md`)를 함께 갱신했습니다.
+
+---
+
+### 2. 모범 사례 / 장점
+- **Baseline 초기화 설계 (우수한 UX)**
+  - 기능 최초 실행 시 기존에 존재하던 대량의 노트·할일이 모두 "새 글"로 오인되는 문제를 `initialized` 플래그와 `knownNoteIds`/`knownTaskIds` baseline 등록을 통해 깔끔하게 방지했습니다.
+  - 현재 활성화된 노트(`activeNoteId`)는 reconcile 시 신규 미확인 목록에서 제외하는 세심한 디테일이 돋보입니다.
+- **점진적 향상(Progressive Enhancement) 기반의 플랫폼 추상화**
+  - OS(Electron `setBadgeCount`, macOS `dock.setBadge`), PWA(`navigator.setAppBadge`), 웹 브라우저(`document.title`)까지 환경에 맞춰 fallback을 자연스럽게 제공했습니다.
+- **Electron 보안 및 입력값 방어 코딩**
+  - `electron/main.js`의 `badge:setCount` 핸들러에서 `secureHandle`을 사용하고, `Number.isFinite`와 `Math.max(0, Math.floor(Number(count)))`로 정수 검증 및 음수 방어 처리를 엄격하게 수행했습니다.
+- **불변성 관리 및 I/O 최적화**
+  - `markNoteAsReadInState` 등 순수 함수에서 상태 변화가 없을 때 동일 참조(`next === prev`)를 반환하도록 설계하여, 불필요한 `localStorage` I/O 쓰기 및 컴포넌트 리렌더링을 차단했습니다.
+- **테스트 및 문서화의 완결성**
+  - 핵심 서비스 로직에 대한 단위 테스트가 충실하게 작성되었으며, `DESIGN.md` 및 `README.md` 계층별 책임 설명까지 누락 없이 동기화되었습니다.
+
+---
+
+### 3. 개선 제안 / 주의점
+- **`localStorage` 저장 크기 및 ID 누적 최적화 (스케일링 고려)**
+  - `knownNoteIds`와 `knownTaskIds`에 삭제되지 않은 모든 ID가 계속 쌓이게 됩니다. 노트와 할일이 수천~수만 건 이상 누적되면 JSON 직렬화/역직렬화 비용과 `localStorage` 용량 한도(약 5MB)에 영향을 줄 수 있으므로, 주기적인 가비지 컬렉션(GC)이나 Set 기반의 최적화 정책을 검토해보는 것이 좋습니다.
+- **창 간(Multi-Window) 실시간 읽음 동기화 검토**
+  - bullsNote는 독립 창(`popout`)과 `BroadcastChannel('bullsnote-sync-v1')`을 활용하고 있습니다. 메인 창이나 별도 창에서 "모두 읽음" 또는 개별 읽음을 수행했을 때, 다른 창의 `unreadBadgeState`에도 실시간(`window.addEventListener('storage')` 또는 BroadcastChannel 메시지)으로 전파되는지 확인이 필요합니다.
+- **브라우저 탭 타이틀(`document.title`) 치환 예외 처리**
+  - `syncAppBadge`에서 타이틀 접두사 `(N) `을 정규식으로 추가/제거할 때, 만약 노트 제목 자체에 괄호로 시작하는 텍스트(예: `(1) 회의록`)가 포함되어 있다면 타이틀 복원 시 의도치 않은 치환이 발생하지 않는지 확인이 권장됩니다.
+
+---
+
+### 4. 한 줄 총평
+데스크톱·PWA·웹 멀티 플랫폼 환경을 유기적으로 고려한 섬세한 뱃지 연동과 baseline 기반의 안정적인 미확인 추적 설계가 돋보이는 완성도 높은 구현입니다.
