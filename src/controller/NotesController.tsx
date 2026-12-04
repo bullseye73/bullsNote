@@ -92,6 +92,14 @@ import {
   syncAppBadge,
 } from '../model/UnreadBadgeService';
 import {
+  SeenNotesState,
+  loadSeenState,
+  saveSeenState,
+  isNoteNew,
+  markNoteSeen,
+  markAllNotesSeen,
+} from '../model/NewNoteTracker';
+import {
   CustomHoliday,
   SchedulePatchInput,
   buildDueDateMorningReminder,
@@ -272,6 +280,12 @@ export interface NotesState {
   unreadTaskCount: number;
   /** 전체 미확인 갯수 (노트 + 할일) */
   totalUnreadCount: number;
+  /** 새(미확인) 노트/할일 ID 집합 */
+  newNoteIds: Set<string>;
+  /** 새(미확인) 노트/할일 개수 */
+  newNotesCount: number;
+  /** 새 항목만 보기 필터 활성화 여부 */
+  newOnlyFilter: boolean;
 }
 
 export interface NotesActions {
@@ -389,6 +403,10 @@ export interface NotesActions {
   markNoteAsRead(id: string): void;
   markTaskAsRead(id: string): void;
   markAllAsRead(): void;
+  setNewOnlyFilter(v: boolean): void;
+  toggleNewOnlyFilter(): void;
+  markNoteAsSeen(id: string): void;
+  markAllNewAsSeen(): void;
   updateTaskSchedule(
     noteId: string,
     patch: SchedulePatchInput,
@@ -551,6 +569,24 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
 
   const [activeTag, setActiveTag] = useState<string | null>(null);
   const [unreadBadgeState, setUnreadBadgeState] = useState<UnreadBadgeState>(() => loadUnreadBadgeState());
+  const [seenState, setSeenState] = useState<SeenNotesState>(() => loadSeenState());
+  const [newOnlyFilter, setNewOnlyFilter] = useState(false);
+
+  const toggleNewOnlyFilter = useCallback(() => {
+    setNewOnlyFilter((v) => !v);
+  }, []);
+
+  const unreadNoteIds = useMemo(
+    () => new Set(unreadBadgeState.unreadNoteIds),
+    [unreadBadgeState.unreadNoteIds],
+  );
+  const unreadTaskIds = useMemo(
+    () => new Set(unreadBadgeState.unreadTaskIds),
+    [unreadBadgeState.unreadTaskIds],
+  );
+  const unreadNoteCount = unreadBadgeState.unreadNoteIds.length;
+  const unreadTaskCount = unreadBadgeState.unreadTaskIds.length;
+  const totalUnreadCount = unreadNoteCount + unreadTaskCount;
 
   const markNoteAsRead = useCallback((id: string) => {
     if (!id) return;
@@ -570,25 +606,55 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
+  const markNoteAsSeen = useCallback(
+    (id: string) => {
+      if (!id) return;
+      markNoteAsRead(id);
+      markTaskAsRead(id);
+      setSeenState((prev) => {
+        const target = notesRef.current.find((n) => n.id === id);
+        const prevSeenAt = prev.seenIds[id];
+        const needsUpdate = target
+          ? target.updatedAt > (prevSeenAt ?? 0) || isNoteNew(target, prev)
+          : prevSeenAt === undefined;
+        if (!needsUpdate) return prev;
+        const ts = target ? Math.max(Date.now(), target.updatedAt) : Date.now();
+        const next = markNoteSeen(prev, id, ts);
+        saveSeenState(next);
+        return next;
+      });
+    },
+    [markNoteAsRead, markTaskAsRead],
+  );
+
+  const newNoteIds = useMemo(() => {
+    const set = new Set<string>([...unreadNoteIds, ...unreadTaskIds]);
+    for (const n of notes) {
+      if (isNoteNew(n, seenState)) {
+        set.add(n.id);
+      }
+    }
+    return set;
+  }, [notes, seenState, unreadNoteIds, unreadTaskIds]);
+
+  const newNotesCount = newNoteIds.size;
+
   const markAllAsRead = useCallback(() => {
     setUnreadBadgeState((prev) => {
       const next = markAllAsReadInState(prev);
       if (next !== prev) saveUnreadBadgeState(next);
       return next;
     });
+    setSeenState(() => {
+      const next = markAllNotesSeen();
+      saveSeenState(next);
+      return next;
+    });
   }, []);
 
-  const unreadNoteIds = useMemo(
-    () => new Set(unreadBadgeState.unreadNoteIds),
-    [unreadBadgeState.unreadNoteIds],
-  );
-  const unreadTaskIds = useMemo(
-    () => new Set(unreadBadgeState.unreadTaskIds),
-    [unreadBadgeState.unreadTaskIds],
-  );
-  const unreadNoteCount = unreadBadgeState.unreadNoteIds.length;
-  const unreadTaskCount = unreadBadgeState.unreadTaskIds.length;
-  const totalUnreadCount = unreadNoteCount + unreadTaskCount;
+  const markAllNewAsSeen = useCallback(() => {
+    markAllAsRead();
+  }, [markAllAsRead]);
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [showFavoriteOnly, setShowFavoriteOnly] = useState(false);
   // 앱을 열면 오늘 대시보드부터 (스펙 1장 성공 기준)
@@ -1483,11 +1549,12 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     if (id) {
       selectedIdRef.current = id;
       markNoteAsRead(id);
+      markNoteAsSeen(id);
     }
     if (id && typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('bullsnote:mobile-open-editor'));
     }
-  }, [markNoteAsRead]);
+  }, [markNoteAsRead, markNoteAsSeen]);
 
   const openNote = useCallback(
     (id: string) => {
@@ -2471,6 +2538,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     selectedDate !== null ||
     showFavoriteOnly ||
     quickFilter !== 'all' ||
+    newOnlyFilter ||
     (searchScope === 'all' && search.trim() !== '');
 
   const flat = useMemo(() => {
@@ -2484,6 +2552,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       return searchResults
         .map((r) => r.note)
         .filter((n) => !isSystemGroupNote(n))
+        .filter((n) => (newOnlyFilter ? newNoteIds.has(n.id) : true))
         .filter((n) => (showFavoriteOnly ? n.favorite : true))
         .filter((n) => (activeTag ? n.tags.includes(activeTag) : true))
         .filter((n) => {
@@ -2499,17 +2568,18 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         });
     }
 
-    // 2. 검색 쿼리 없이 필터(즐겨찾기, 태그, 날짜, 퀵필터)만 활성화된 경우
+    // 2. 검색 쿼리 없이 필터(즐겨찾기, 태그, 날짜, 퀵필터, 새 항목)만 활성화된 경우
     const isDateFiltered = selectedDate !== null;
     const isQuickFiltered = quickFilter !== 'all';
     const isFavFiltered = showFavoriteOnly;
     const pool =
-      (searchScope === 'all' && (isQuickFiltered || isDateFiltered)) || isFavFiltered
+      (searchScope === 'all' && (isQuickFiltered || isDateFiltered)) || isFavFiltered || newOnlyFilter
         ? notes
         : currentProjectNotes;
 
     return pool
       .filter((n) => !isSystemGroupNote(n))
+      .filter((n) => (newOnlyFilter ? newNoteIds.has(n.id) : true))
       .filter((n) => (showFavoriteOnly ? n.favorite : true))
       .filter((n) => (activeTag ? n.tags.includes(activeTag) : true))
       .filter((n) => {
@@ -2523,7 +2593,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         if (quickFilter === 'attachment') return Boolean(n.attachments && n.attachments.length > 0);
         return true;
       })
-      .sort(noteComparator);
+      .sort(newOnlyFilter ? (a, b) => b.createdAt - a.createdAt : noteComparator);
   }, [
     notes,
     currentProjectNotes,
@@ -2535,6 +2605,8 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     selectedDate,
     showFavoriteOnly,
     quickFilter,
+    newOnlyFilter,
+    newNoteIds,
     noteComparator,
   ]);
 
@@ -3980,6 +4052,20 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
 
   const selected = useMemo(() => notes.find((n) => n.id === selectedId) ?? null, [notes, selectedId]);
 
+  useEffect(() => {
+    if (!selected || !selectedId || isApplyingSupabaseRemoteRef.current) return;
+    const ts = Math.max(Date.now(), selected.updatedAt);
+    setSeenState((prev) => {
+      const prevSeenAt = prev.seenIds[selected.id];
+      if (prevSeenAt !== undefined && prevSeenAt >= selected.updatedAt && !isNoteNew(selected, prev)) {
+        return prev;
+      }
+      const next = markNoteSeen(prev, selected.id, ts);
+      saveSeenState(next);
+      return next;
+    });
+  }, [selectedId, selected?.updatedAt, selected]);
+
   const value = useMemo(
     () => ({
       projects,
@@ -4132,12 +4218,19 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       markNoteAsRead,
       markTaskAsRead,
       markAllAsRead,
+      setNewOnlyFilter,
+      toggleNewOnlyFilter,
+      markNoteAsSeen,
+      markAllNewAsSeen,
       customHolidays,
       unreadNoteIds,
       unreadTaskIds,
       unreadNoteCount,
       unreadTaskCount,
       totalUnreadCount,
+      newNoteIds,
+      newNotesCount,
+      newOnlyFilter,
       openPlannerView,
       closePlannerView,
       updateTaskSchedule,
@@ -4291,12 +4384,19 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       markNoteAsRead,
       markTaskAsRead,
       markAllAsRead,
+      setNewOnlyFilter,
+      toggleNewOnlyFilter,
+      markNoteAsSeen,
+      markAllNewAsSeen,
       customHolidays,
       unreadNoteIds,
       unreadTaskIds,
       unreadNoteCount,
       unreadTaskCount,
       totalUnreadCount,
+      newNoteIds,
+      newNotesCount,
+      newOnlyFilter,
       openPlannerView,
       closePlannerView,
       updateTaskSchedule,

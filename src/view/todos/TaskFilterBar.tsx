@@ -1,5 +1,5 @@
 // VIEW: 할일 필터 막대 — 각 필터는 기준 하나만 (상태 / 기간 / 폴더 / 태그)
-import { Button, Chip, Group, Select } from '@mantine/core';
+import { Badge, Button, Chip, Group, Select } from '@mantine/core';
 import { IconFilterOff } from '@tabler/icons-react';
 import { useMemo } from 'react';
 import { useNotes } from '../../controller/NotesController';
@@ -23,7 +23,17 @@ interface TaskFilterBarProps {
 }
 
 export function TaskFilterBar({ value, onChange, items, hideStatus }: TaskFilterBarProps) {
-  const { projects, todoStatusLabels, todoStatusOrder, customTodoStatuses } = useNotes();
+  const { projects, todoStatusLabels, todoStatusOrder, customTodoStatuses, newNoteIds } = useNotes();
+
+  const newCountByStatus = useMemo(() => {
+    const map = new Map<TodoStatus, number>();
+    for (const i of items) {
+      if (newNoteIds.has(i.note.id)) {
+        map.set(i.status, (map.get(i.status) ?? 0) + 1);
+      }
+    }
+    return map;
+  }, [items, newNoteIds]);
 
   const statusOptions = useMemo(() => {
     const customMap = new Map(customTodoStatuses.map((s) => [s.id, s]));
@@ -63,11 +73,19 @@ export function TaskFilterBar({ value, onChange, items, hideStatus }: TaskFilter
           onChange={(v) => onChange({ ...value, statuses: v as TodoStatus[] })}
         >
           <Group gap={4}>
-            {statusOptions.map((o) => (
-              <Chip key={o.value} value={o.value} size="xs" variant="light">
-                {o.label}
-              </Chip>
-            ))}
+            {statusOptions.map((o) => {
+              const newCount = newCountByStatus.get(o.value) ?? 0;
+              return (
+                <Chip key={o.value} value={o.value} size="xs" variant="light">
+                  {o.label}
+                  {newCount > 0 && (
+                    <Badge size="xs" variant="filled" color="red" radius="xl" ml={4}>
+                      +{newCount}
+                    </Badge>
+                  )}
+                </Chip>
+              );
+            })}
           </Group>
         </Chip.Group>
       )}

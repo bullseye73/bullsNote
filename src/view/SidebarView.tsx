@@ -26,6 +26,7 @@ import {
   IconCalendar,
   IconCalendarEvent,
   IconChecklist,
+  IconChecks,
   IconLayoutDashboard,
   IconChevronDown,
   IconChevronRight,
@@ -152,6 +153,11 @@ export function SidebarView({ onOpenGoogleSyncModal: _onOpenGoogleSyncModal }: S
     unreadTaskCount,
     totalUnreadCount,
     markAllAsRead,
+    newNoteIds,
+    newNotesCount,
+    newOnlyFilter,
+    setNewOnlyFilter,
+    markAllNewAsSeen,
     openQuickCapture,
 } = useNotes();
   const isPhone = Boolean(useMediaQuery('(max-width: 767px)'));
@@ -162,7 +168,8 @@ export function SidebarView({ onOpenGoogleSyncModal: _onOpenGoogleSyncModal }: S
     setActiveTag(null);
     setSelectedDate(null);
     setQuickFilter('all');
-  }, [setSearch, setActiveTag, setSelectedDate, setQuickFilter]);
+    setNewOnlyFilter(false);
+  }, [setSearch, setActiveTag, setSelectedDate, setQuickFilter, setNewOnlyFilter]);
 
   // 오늘 날짜 YYYY-MM-DD 포맷
   const todayStr = useMemo(() => {
@@ -432,6 +439,51 @@ export function SidebarView({ onOpenGoogleSyncModal: _onOpenGoogleSyncModal }: S
       >
         빠른 입력
       </Button>
+
+      {/* 새 항목 (미확인 노트/할일) 빠른 필터 + 모두 확인 */}
+      {(newNotesCount > 0 || newOnlyFilter) && (
+        <Group gap={4} wrap="nowrap">
+          <Button
+            size="xs"
+            variant={newOnlyFilter ? 'filled' : 'light'}
+            color="blue"
+            radius="md"
+            style={{ flex: 1 }}
+            leftSection={<IconSparkles size={13} />}
+            onClick={() => {
+              if (newOnlyFilter) {
+                setNewOnlyFilter(false);
+              } else {
+                closePlannerView();
+                setShowFavoriteOnly(false);
+                setSearch('');
+                setActiveTag(null);
+                setSelectedDate(null);
+                setQuickFilter('all');
+                setNewOnlyFilter(true);
+              }
+            }}
+            styles={{ root: { fontWeight: 600, height: 28 } }}
+          >
+            새 항목 ({newNotesCount})
+          </Button>
+          {newNotesCount > 0 && (
+            <Tooltip label="모든 새 항목 확인 처리">
+              <Button
+                size="xs"
+                variant="subtle"
+                color="gray"
+                radius="md"
+                leftSection={<IconChecks size={13} />}
+                onClick={markAllNewAsSeen}
+                styles={{ root: { height: 28, paddingLeft: 7, paddingRight: 7, fontSize: 11 } }}
+              >
+                모두 확인
+              </Button>
+            </Tooltip>
+          )}
+        </Group>
+      )}
 
       {/* 상단 검색 입력 + 새 노트 버튼 */}
       <div>
@@ -726,6 +778,15 @@ export function SidebarView({ onOpenGoogleSyncModal: _onOpenGoogleSyncModal }: S
               const totalNoteCount = notes.filter((n) =>
                 descendantIds.has(n.projectId || 'default'),
               ).length;
+              const directNewCount = notes.filter(
+                (n) => (n.projectId || 'default') === proj.id && newNoteIds.has(n.id),
+              ).length;
+              const newCountForFolder =
+                isCollapsed && hasChildren
+                  ? notes.filter(
+                      (n) => descendantIds.has(n.projectId || 'default') && newNoteIds.has(n.id),
+                    ).length
+                  : directNewCount;
 
               const canAddSubFolder = depth < MAX_PROJECT_DEPTH;
               const isDragging = draggingProjectId === proj.id;
@@ -866,6 +927,19 @@ export function SidebarView({ onOpenGoogleSyncModal: _onOpenGoogleSyncModal }: S
                                 style={{ paddingLeft: 4, paddingRight: 4, fontSize: 9.5 }}
                               >
                                 +{subFolderCount}
+                              </Badge>
+                            </Tooltip>
+                          )}
+                          {newCountForFolder > 0 && (
+                            <Tooltip label={`새/업데이트된 노트 ${newCountForFolder}개`}>
+                              <Badge
+                                size="xs"
+                                variant="filled"
+                                color="red"
+                                radius="xl"
+                                style={{ paddingLeft: 5, paddingRight: 5, fontSize: 10 }}
+                              >
+                                +{newCountForFolder}
                               </Badge>
                             </Tooltip>
                           )}

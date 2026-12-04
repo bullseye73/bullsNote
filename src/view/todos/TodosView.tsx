@@ -45,10 +45,9 @@ export function TodosView() {
     resetTodoStatusLabels,
     addCustomTodoStatus,
     deleteCustomTodoStatus,
-    unreadTaskIds,
-    unreadTaskCount,
-    markTaskAsRead,
-    markAllAsRead,
+    newNoteIds,
+    markNoteAsSeen,
+    markAllNewAsSeen,
   } = useNotes();
   const tasks = useTaskItems();
   const [filter, setFilterState] = useState<TaskFilter>(loadFilter);
@@ -123,13 +122,13 @@ export function TodosView() {
       key={item.note.id}
       item={item}
       sourceTitle={tasks.sourceTitleOf(item)}
-      isUnread={unreadTaskIds.has(item.note.id)}
+      isUnread={newNoteIds.has(item.note.id)}
       onOpen={(noteId) => {
-        markTaskAsRead(noteId);
+        markNoteAsSeen(noteId);
         tasks.openDetail(noteId);
       }}
       onToggleDone={(noteId, done) => {
-        markTaskAsRead(noteId);
+        markNoteAsSeen(noteId);
         tasks.toggleDone(noteId, done);
       }}
       onOpenSource={tasks.openSource}
@@ -158,6 +157,11 @@ export function TodosView() {
     />
   );
 
+  const todoNewCount = useMemo(
+    () => tasks.items.filter((i) => newNoteIds.has(i.note.id)).length,
+    [tasks.items, newNoteIds],
+  );
+
   const listItems = useMemo(
     () => sortTasksForList(filterTasks(tasks.items, filter, tasks.todayIso)),
     [tasks.items, filter, tasks.todayIso]
@@ -182,12 +186,12 @@ export function TodosView() {
             <Text fw={700} fz={20} style={{ letterSpacing: '-0.3px' }}>
               할일
             </Text>
-            {unreadTaskCount > 0 && (
+            {todoNewCount > 0 && (
               <Group gap={6} wrap="nowrap">
                 <Badge size="sm" variant="filled" color="red" radius="xl">
-                  NEW {unreadTaskCount}
+                  NEW {todoNewCount}
                 </Badge>
-                <Button size="compact-xs" variant="light" color="red" onClick={markAllAsRead}>
+                <Button size="compact-xs" variant="light" color="red" onClick={markAllNewAsSeen}>
                   모두 읽음
                 </Button>
               </Group>
@@ -268,6 +272,7 @@ export function TodosView() {
             <Group align="flex-start" gap="md" p="lg" wrap="nowrap">
               {todoStatusOrder.map((status) => {
                 const colItems = boardItems.filter((i) => i.status === status);
+                const colNewCount = colItems.filter((i) => newNoteIds.has(i.note.id)).length;
                 const isEditing = editingStatus === status;
                 const isBuiltin = isBuiltinTodoStatus(status);
                 const isDropTarget = dragOverStatus === status && draggingNoteId !== null;
@@ -348,6 +353,11 @@ export function TodosView() {
                           <Text c="dimmed" size="xs">
                             {colItems.length}
                           </Text>
+                          {colNewCount > 0 && (
+                            <Badge size="xs" variant="filled" color="red" radius="xl">
+                              +{colNewCount}
+                            </Badge>
+                          )}
                           <Tooltip label="상태 이름 변경" openDelay={400}>
                             <ActionIcon
                               size="xs"

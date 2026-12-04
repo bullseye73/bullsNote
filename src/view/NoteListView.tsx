@@ -30,6 +30,7 @@ import {
   IconBellRinging,
   IconCalendar,
   IconCalendarEvent,
+  IconChecks,
   IconMessageCircle,
   IconPin,
   IconPlus,
@@ -56,6 +57,19 @@ import { getDueDateBadgeInfo } from '../model/PlannerService';
 
 const COLLAPSE_MAP_STORAGE_KEY = 'bullsnote.notes.collapseMap.v1';
 const COMPACT_DENSITY_STORAGE_KEY = 'bullsnote.notes.compactDensity';
+
+function countNewNodeDescendants(node: TreeNode, newIds: Set<string>): number {
+  let count = 0;
+  for (const child of node.children) {
+    if (newIds.has(child.note.id)) {
+      count += 1;
+    }
+    if (child.children.length > 0) {
+      count += countNewNodeDescendants(child, newIds);
+    }
+  }
+  return count;
+}
 
 function RowActions({
   id,
@@ -454,7 +468,7 @@ function TreeRow({
   onDragEnd: () => void;
   descendantCounts: Map<string, number>;
 }) {
-  const { selectedId, select, notes, changeTodoStatus, unreadNoteIds, unreadTaskIds } = useNotes();
+  const { selectedId, select, notes, changeTodoStatus, newNoteIds } = useNotes();
   const scheme = useComputedColorScheme('light', { getInitialValueInEffect: true });
   const isDark = scheme === 'dark';
 
@@ -465,6 +479,11 @@ function TreeRow({
   const isTodoDone = effectiveTodoStatus === 'done';
   const active = !isSystemGroup && n.id === selectedId;
   const isCollapsed = isNodeCollapsed(n);
+  const isNew = !isSystemGroup && newNoteIds.has(n.id);
+  const newChildrenCount =
+    node.children.length > 0 && newNoteIds.size > 0
+      ? countNewNodeDescendants(node, newNoteIds)
+      : 0;
   const cfg = getPastelConfig(n.color);
 
   const isNoteLocked = false;
@@ -512,6 +531,8 @@ function TreeRow({
               ? 'var(--mantine-color-blue-5)'
               : active
               ? cfg.border
+              : isNew
+              ? 'var(--mantine-color-blue-4)'
               : 'var(--bn-border-subtle)',
           borderLeft: isOver
             ? '5px solid var(--mantine-color-blue-5)'
@@ -524,6 +545,10 @@ function TreeRow({
               : 'rgba(231, 245, 255, 0.9)'
             : active
             ? cfg.bg
+            : isNew
+            ? isDark
+              ? 'rgba(34, 139, 230, 0.08)'
+              : 'rgba(231, 245, 255, 0.5)'
             : 'var(--bn-card-bg)',
           opacity: isDragging ? 0.35 : 1,
           transform: isOver ? 'scale(1.01)' : 'none',
@@ -615,11 +640,11 @@ function TreeRow({
             >
               {n.title || '제목 없음'}
             </Text>
-            {!isSystemGroup && (unreadNoteIds.has(n.id) || unreadTaskIds.has(n.id)) && (
+            {isNew && (
               <Badge
                 size="xs"
                 variant="filled"
-                color="red"
+                color="blue"
                 radius="sm"
                 style={{ flexShrink: 0, paddingLeft: 4, paddingRight: 4 }}
               >
@@ -711,6 +736,19 @@ function TreeRow({
                     flexShrink: 0,
                   }}
                 />
+              </Tooltip>
+            )}
+            {isCollapsed && newChildrenCount > 0 && (
+              <Tooltip label={`접힌 하위 항목 중 새 항목 ${newChildrenCount}개`}>
+                <Badge
+                  size="xs"
+                  variant="filled"
+                  color="blue"
+                  radius="sm"
+                  style={{ flexShrink: 0, paddingLeft: 5, paddingRight: 5 }}
+                >
+                  +{newChildrenCount} NEW
+                </Badge>
               </Tooltip>
             )}
             {node.children.length > 0 && (
@@ -828,9 +866,15 @@ export function NoteListView() {
     searchScope,
     changeTodoStatus,
     setParent,
-    unreadNoteIds,
-    unreadTaskIds,
+    newNoteIds,
+    newNotesCount,
+    newOnlyFilter,
+    toggleNewOnlyFilter,
+    setNewOnlyFilter,
+    markAllNewAsSeen,
   } = useNotes();
+  const scheme = useComputedColorScheme('light', { getInitialValueInEffect: true });
+  const isDark = scheme === 'dark';
   const [collapseMap, setCollapseMap] = useState<Record<string, boolean>>(() => {
     try {
       const saved = localStorage.getItem(COLLAPSE_MAP_STORAGE_KEY);
@@ -1018,6 +1062,23 @@ export function NoteListView() {
           </Stack>
         );
       }
+      if (newOnlyFilter) {
+        return (
+          <Stack align="center" justify="center" h="100%" gap="xs" p="xl">
+            <Text c="dimmed" size="sm">
+              새로운 미확인 항목이 없습니다.
+            </Text>
+            <Button
+              size="compact-xs"
+              variant="light"
+              color="blue"
+              onClick={() => setNewOnlyFilter(false)}
+            >
+              전체 목록으로 돌아가기
+            </Button>
+          </Stack>
+        );
+      }
       return (
         <Stack align="center" justify="center" h="100%" gap="xs" p="xl">
           <Text c="dimmed" size="sm">
@@ -1029,7 +1090,38 @@ export function NoteListView() {
     return (
       <ScrollArea h="100%" type="auto">
         <Stack gap={4} p="xs">
-          <Group justify="flex-end" gap={4} wrap="nowrap">
+          <Group justify="space-between" gap={4} wrap="nowrap">
+            <Group gap={4} wrap="nowrap">
+              {(newNotesCount > 0 || newOnlyFilter) && (
+                <>
+                  <Tooltip label={newOnlyFilter ? '새 항목 필터 해제' : '새 항목만 모아보기'}>
+                    <Button
+                      size="compact-xs"
+                      variant={newOnlyFilter ? 'filled' : 'light'}
+                      color="blue"
+                      onClick={toggleNewOnlyFilter}
+                      styles={{ root: { fontSize: 11, height: 22, paddingLeft: 6, paddingRight: 6 } }}
+                    >
+                      NEW {newNotesCount}
+                    </Button>
+                  </Tooltip>
+                  {newNotesCount > 0 && (
+                    <Tooltip label="모든 새 항목 확인 처리">
+                      <Button
+                        size="compact-xs"
+                        variant="subtle"
+                        color="gray"
+                        leftSection={<IconChecks size={12} />}
+                        onClick={markAllNewAsSeen}
+                        styles={{ root: { fontSize: 11, height: 22, paddingLeft: 5, paddingRight: 5 } }}
+                      >
+                        모두 확인
+                      </Button>
+                    </Tooltip>
+                  )}
+                </>
+              )}
+            </Group>
             <Tooltip label={compactDensity ? '기본 2줄 보기로 전환' : '컴팩트 1줄 보기로 전환'}>
               <Button
                 size="compact-xs"
@@ -1092,6 +1184,7 @@ export function NoteListView() {
           )}
           {flat.map((n) => {
             const active = n.id === selectedId;
+            const isNew = !isSystemGroupNote(n) && newNoteIds.has(n.id);
             const cfg = getPastelConfig(n.color);
             const proj = projects.find((p) => p.id === (n.projectId || 'default'));
             const snippet = getSearchSnippet(n.content, searchTokens);
@@ -1106,9 +1199,19 @@ export function NoteListView() {
                 className={`note-card-item ${active ? 'active-pastel-card' : 'inactive-note-card'}`}
                 style={{
                   cursor: 'pointer',
-                  borderColor: active ? cfg.border : 'var(--bn-border-subtle)',
+                  borderColor: active
+                    ? cfg.border
+                    : isNew
+                    ? 'var(--mantine-color-blue-4)'
+                    : 'var(--bn-border-subtle)',
                   borderLeft: active ? `4px solid ${cfg.border}` : `3px solid ${cfg.border}`,
-                  background: active ? cfg.bg : 'var(--bn-card-bg)',
+                  background: active
+                    ? cfg.bg
+                    : isNew
+                    ? isDark
+                      ? 'rgba(34, 139, 230, 0.08)'
+                      : 'rgba(231, 245, 255, 0.5)'
+                    : 'var(--bn-card-bg)',
                 }}
                 onClick={() => select(n.id)}
                 py={4}
@@ -1117,9 +1220,9 @@ export function NoteListView() {
                 {/* 1줄: 제목 + 프로젝트/알람 배지 */}
                 <Group justify="space-between" align="center" wrap="nowrap" gap={4}>
                   <Group gap={6} wrap="nowrap" style={{ flex: 1, minWidth: 0 }}>
-                    {searchScope === 'all' && proj && (
+                    {(searchScope === 'all' || newOnlyFilter) && proj && (
                       <Badge size="xs" variant="light" color="gray" style={{ flexShrink: 0 }}>
-                        {proj.icon ? `${proj.icon} ${proj.name}` : proj.name}
+                        {proj.icon ? `${proj.icon} ${proj.name}` : `📁 ${proj.name}`}
                       </Badge>
                     )}
                     <Text
@@ -1130,11 +1233,11 @@ export function NoteListView() {
                     >
                       <HighlightText text={n.title || '제목 없음'} tokens={searchTokens} />
                     </Text>
-                    {!isSystemGroupNote(n) && (unreadNoteIds.has(n.id) || unreadTaskIds.has(n.id)) && (
+                    {isNew && (
                       <Badge
                         size="xs"
                         variant="filled"
-                        color="red"
+                        color="blue"
                         radius="sm"
                         style={{ flexShrink: 0, paddingLeft: 4, paddingRight: 4 }}
                       >
@@ -1261,6 +1364,35 @@ export function NoteListView() {
                     모두 펼치기
                   </Button>
                 </Tooltip>
+              </>
+            )}
+            {(newNotesCount > 0 || newOnlyFilter) && (
+              <>
+                <Tooltip label={newOnlyFilter ? '새 항목 필터 해제' : '새 항목만 모아보기'}>
+                  <Button
+                    size="compact-xs"
+                    variant={newOnlyFilter ? 'filled' : 'light'}
+                    color="blue"
+                    onClick={toggleNewOnlyFilter}
+                    styles={{ root: { fontSize: 11, height: 22, paddingLeft: 6, paddingRight: 6 } }}
+                  >
+                    NEW {newNotesCount}
+                  </Button>
+                </Tooltip>
+                {newNotesCount > 0 && (
+                  <Tooltip label="모든 새 항목 확인 처리">
+                    <Button
+                      size="compact-xs"
+                      variant="subtle"
+                      color="gray"
+                      leftSection={<IconChecks size={12} />}
+                      onClick={markAllNewAsSeen}
+                      styles={{ root: { fontSize: 11, height: 22, paddingLeft: 5, paddingRight: 5 } }}
+                    >
+                      모두 확인
+                    </Button>
+                  </Tooltip>
+                )}
               </>
             )}
           </Group>
