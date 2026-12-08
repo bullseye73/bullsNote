@@ -1,4 +1,5 @@
 import { extractKeywordTags } from './aiHelper';
+import { extractPageInTab } from './pageExtractor';
 import {
   ClipMode,
   ClipPayload,
@@ -27,6 +28,7 @@ let currentWindowId: number | undefined;
 
 const statusBadge = document.getElementById('statusBadge') as HTMLDivElement;
 const statusText = document.getElementById('statusText') as HTMLSpanElement;
+const refreshBtn = document.getElementById('refreshBtn') as HTMLButtonElement;
 const versionBadge = document.getElementById('versionBadge') as HTMLSpanElement;
 const targetLocationBadge = document.getElementById('targetLocationBadge') as HTMLSpanElement;
 const updateExistingInput = document.getElementById('updateExistingInput') as HTMLInputElement;
@@ -97,20 +99,21 @@ async function refreshConnectionAndQueue(): Promise<boolean> {
   return health.ok;
 }
 
-async function initializeFromDraftAndTab(): Promise<void> {
-  const [draft, status] = await Promise.all([loadDraft(), loadStatus()]);
-  applyDraftToUi(draft, false);
-  applyStatusToUi(status);
-
+async function refreshFromActiveTab(forceOverwrite = false): Promise<void> {
+  if (forceOverwrite && refreshBtn) {
+    refreshBtn.disabled = true;
+  }
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab) return;
     currentWindowId = tab.windowId;
     const tabUrl = tab.url || '';
+
+    const draft = await loadDraft();
     const sameTabAsDraft = Boolean(draft.url && tabUrl && draft.url === tabUrl);
     const hasDraftContent = Boolean(draft.title || draft.content);
 
-    if (sameTabAsDraft && hasDraftContent) {
+    if (!forceOverwrite && sameTabAsDraft && hasDraftContent) {
       currentUrl = draft.url;
       return;
     }
@@ -118,57 +121,54 @@ async function initializeFromDraftAndTab(): Promise<void> {
     let nextTitle = tab.title || '';
     let nextUrl = tabUrl;
     let nextContent = '';
+    let extraKeywords: string[] | undefined;
 
     if (tab.id && tab.id >= 0) {
       try {
         const [{ result }] = await chrome.scripting.executeScript({
           target: { tabId: tab.id },
-          func: () => {
-            const selection = window.getSelection()?.toString().trim() || '';
-            const metaDesc =
-              document.querySelector('meta[name="description"]')?.getAttribute('content')?.trim() ||
-              document.querySelector('meta[property="og:description"]')?.getAttribute('content')?.trim() ||
-              '';
-            const excerpt = (document.body?.innerText || '').trim().slice(0, 1200);
-            return {
-              title: document.title || '',
-              url: location.href,
-              content: selection || metaDesc || excerpt,
-            };
-          },
+          func: extractPageInTab,
         });
         if (result) {
           if (result.title) nextTitle = result.title;
           if (result.url) nextUrl = result.url;
-          if (result.content) nextContent = result.content;
+          if (result.keywords) extraKeywords = result.keywords;
+          nextContent = result.text || result.description || '';
         }
       } catch {
         // chrome:// 등 스크립트 주입 불가 페이지
       }
     }
 
-    const shouldAutoTag = !draft.tags.trim();
-    const autoTags = shouldAutoTag
-      ? extractKeywordTags(nextTitle, nextContent)
-          .map((t) => `#${t}`)
-          .join(' ')
-      : draft.tags;
+    const nextTags = extractKeywordTags(nextTitle, nextContent, 5, extraKeywords)
+      .map((t) => `#${t}`)
+      .join(' ');
 
     currentUrl = nextUrl;
     titleInput.value = nextTitle;
+    tagsInput.value = nextTags;
     contentInput.value = nextContent;
-    if (shouldAutoTag) {
-      tagsInput.value = autoTags;
-    }
+
     await saveDraft({
       url: nextUrl,
       title: nextTitle,
+      tags: nextTags,
       content: nextContent,
-      ...(shouldAutoTag ? { tags: autoTags } : {}),
     });
   } catch {
     // ignore
+  } finally {
+    if (forceOverwrite && refreshBtn) {
+      refreshBtn.disabled = false;
+    }
   }
+}
+
+async function initializeFromDraftAndTab(): Promise<void> {
+  const [draft, status] = await Promise.all([loadDraft(), loadStatus()]);
+  applyDraftToUi(draft, false);
+  applyStatusToUi(status);
+  await refreshFromActiveTab(false);
 }
 
 for (const btn of tabButtons) {
@@ -194,6 +194,10 @@ contentInput.addEventListener('input', () => {
 
 updateExistingInput.addEventListener('change', () => {
   void saveDraft({ updateExisting: updateExistingInput.checked });
+});
+
+refreshBtn?.addEventListener('click', () => {
+  void refreshFromActiveTab(true);
 });
 
 saveBtn.addEventListener('click', async () => {
@@ -302,7 +306,7 @@ onClipperStorageChange((changes) => {
   }
 });
 
-const extensionVersion = chrome.runtime?.getManifest?.().version ?? '0.2.0';
+const extensionVersion = chrome.runtime?.getManifest?.().version ?? '0.3.0';
 if (versionBadge) {
   versionBadge.textContent = `v${extensionVersion}`;
 }

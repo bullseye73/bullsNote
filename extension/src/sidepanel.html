@@ -217,13 +217,56 @@
         line-height: 1.5;
       }
       .btn-ai {
-        width: 100%;
+        flex: 1;
         background: var(--surface);
         border-color: var(--accent);
         color: var(--accent);
       }
       .btn-ai:hover {
         background: rgba(37, 99, 235, 0.08);
+      }
+      .btn-refresh {
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+      .page-type-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+      .page-type-label {
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--muted);
+        white-space: nowrap;
+      }
+      .page-type-select {
+        flex: 1;
+        min-width: 120px;
+        padding: 5px 8px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--text);
+        font-family: inherit;
+        font-size: 12px;
+        outline: none;
+      }
+      .page-type-select:focus {
+        border-color: var(--accent);
+      }
+      .page-type-detected {
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--accent);
+        background: rgba(37, 99, 235, 0.1);
+        padding: 3px 7px;
+        border-radius: 6px;
+        white-space: nowrap;
+      }
+      .page-type-detected:empty {
+        display: none;
       }
       .field-header {
         display: flex;
@@ -453,7 +496,7 @@
         <div class="brand">
           <img src="icons/icon128.png" alt="BullsNote" />
           <span>BullsNote Sidekick</span>
-          <span class="version-badge" id="versionBadge">v0.2.0</span>
+          <span class="version-badge" id="versionBadge">v0.3.0</span>
         </div>
         <div class="status" id="statusBadge" title="로컬 BullsNote 연결 상태">
           <span id="statusText">○ 확인 중...</span>
@@ -474,8 +517,21 @@
         </label>
       </div>
 
+      <div class="page-type-row">
+        <label class="page-type-label" for="pageTypeSelect">페이지 유형</label>
+        <select id="pageTypeSelect" class="page-type-select">
+          <option value="auto">자동 감지</option>
+          <option value="shopping">🛍️ 쇼핑몰</option>
+          <option value="news">📰 뉴스</option>
+          <option value="blog">✍️ 블로그</option>
+          <option value="general">📄 일반</option>
+        </select>
+        <span class="page-type-detected" id="pageTypeDetected"></span>
+      </div>
+
       <div class="row">
         <button class="btn btn-ai" id="aiSummaryBtn" type="button">현재 페이지 AI 요약</button>
+        <button class="btn btn-refresh" id="refreshPageBtn" type="button" title="현재 활성 탭의 제목·태그·본문을 다시 불러옵니다">↻ 현재 페이지</button>
       </div>
       <div class="ai-meta" id="aiMeta"></div>
 
@@ -485,7 +541,7 @@
           <div class="version-grid">
             <div class="version-item">
               <span class="version-label">확장 프로그램</span>
-              <span class="version-value" id="extVersionValue">v0.2.0</span>
+              <span class="version-value" id="extVersionValue">v0.3.0</span>
             </div>
             <div class="version-item">
               <span class="version-label">BullsNote 앱</span>

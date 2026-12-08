@@ -82,6 +82,33 @@
         padding: 1px 6px;
         border-radius: 999px;
       }
+      .header-right {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .btn-icon {
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--text);
+        width: 24px;
+        height: 24px;
+        padding: 0;
+        border-radius: 999px;
+        font-size: 13px;
+        line-height: 1;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .btn-icon:hover {
+        filter: brightness(0.95);
+      }
+      .btn-icon:disabled {
+        opacity: 0.6;
+        cursor: not-allowed;
+      }
       .status {
         display: inline-flex;
         align-items: center;
@@ -272,8 +299,11 @@
           <span>BullsNote Clipper</span>
           <span class="version-badge" id="versionBadge">v0.2.0</span>
         </div>
-        <div class="status" id="statusBadge" title="로컬 BullsNote 연결 상태">
-          <span id="statusText">○ 확인 중...</span>
+        <div class="header-right">
+          <button class="btn-icon" id="refreshBtn" type="button" title="현재 페이지 다시 불러오기">↻</button>
+          <div class="status" id="statusBadge" title="로컬 BullsNote 연결 상태">
+            <span id="statusText">○ 확인 중...</span>
+          </div>
         </div>
       </div>
 

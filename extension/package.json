@@ -1,6 +1,6 @@
 {
   "name": "bullsnote-clipper-extension",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "BullsNote Clipper & Sidekick Chrome Extension (Manifest V3)",
   "type": "module",

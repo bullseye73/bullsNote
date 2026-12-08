@@ -1,4 +1,12 @@
-import { extractKeywordTags, summarizePageAsMarkdown } from './aiHelper';
+import { extractKeywordTags, summarizeExtractedPage } from './aiHelper';
+import {
+  detectPageType,
+  ExtractedPageData,
+  extractPageInTab,
+  finalizeExtractedPageData,
+  PageType,
+  RawExtractedPageData,
+} from './pageExtractor';
 import {
   ClipMode,
   ClipPayload,
@@ -35,7 +43,10 @@ const resetInstructionsBtn = document.getElementById('resetInstructionsBtn') as 
 const instructionsStatus = document.getElementById('instructionsStatus') as HTMLDivElement;
 const targetLocationBadge = document.getElementById('targetLocationBadge') as HTMLSpanElement;
 const updateExistingInput = document.getElementById('updateExistingInput') as HTMLInputElement;
+const pageTypeSelect = document.getElementById('pageTypeSelect') as HTMLSelectElement;
+const pageTypeDetected = document.getElementById('pageTypeDetected') as HTMLSpanElement;
 const aiSummaryBtn = document.getElementById('aiSummaryBtn') as HTMLButtonElement;
+const refreshPageBtn = document.getElementById('refreshPageBtn') as HTMLButtonElement;
 const aiMeta = document.getElementById('aiMeta') as HTMLDivElement;
 const titleInput = document.getElementById('titleInput') as HTMLInputElement;
 const urlInput = document.getElementById('urlInput') as HTMLInputElement;
@@ -52,8 +63,37 @@ const tabButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('.tab
 let currentMode: ClipMode = 'note';
 let previewMode: 'edit' | 'view' = 'edit';
 let rawExtractedText = '';
+let lastExtractedRaw: RawExtractedPageData | null = null;
 let instructionsSaveTimer: number | undefined;
 let instructionsStatusTimer: number | undefined;
+let tabRefreshTimer: number | undefined;
+
+function getPageTypeLabel(pageType: PageType): string {
+  switch (pageType) {
+    case 'shopping':
+      return '🛍️ 쇼핑몰';
+    case 'news':
+      return '📰 뉴스';
+    case 'blog':
+      return '✍️ 블로그';
+    default:
+      return '📄 일반';
+  }
+}
+
+function getSelectedPageTypeOverride(): PageType | undefined {
+  const val = pageTypeSelect?.value;
+  if (val === 'shopping' || val === 'news' || val === 'blog' || val === 'general') {
+    return val;
+  }
+  return undefined;
+}
+
+function updateDetectedTypeUi(detected: PageType): void {
+  if (pageTypeDetected) {
+    pageTypeDetected.textContent = `감지: ${getPageTypeLabel(detected)}`;
+  }
+}
 
 function showInstructionsFeedback(message: string): void {
   if (!instructionsStatus) return;
@@ -313,42 +353,52 @@ async function renderRecentClips(): Promise<void> {
   }
 }
 
-async function extractActiveTabContent(): Promise<{ title: string; url: string; text: string } | null> {
+async function extractActiveTabContent(): Promise<ExtractedPageData | null> {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab) return null;
 
   let nextTitle = tab.title || '';
   let nextUrl = tab.url || '';
-  let nextText = '';
 
   if (tab.id && tab.id >= 0) {
     const [{ result }] = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      func: () => {
-        const selection = window.getSelection()?.toString().trim() || '';
-        const article = document.querySelector('article, main');
-        const articleText = article ? (article as HTMLElement).innerText.trim() : '';
-        const bodyText = document.body?.innerText?.trim() || '';
-        const text = selection || (articleText.length >= 200 ? articleText : bodyText || articleText);
-        return {
-          title: document.title || '',
-          url: location.href,
-          text: text.replace(/\n{3,}/g, '\n\n').trim().slice(0, 12000),
-        };
-      },
+      func: extractPageInTab,
     });
     if (result) {
-      nextTitle = result.title || nextTitle;
-      nextUrl = result.url || nextUrl;
-      nextText = result.text || '';
+      const raw: RawExtractedPageData = {
+        ...result,
+        title: result.title || nextTitle,
+        url: result.url || nextUrl,
+      };
+      lastExtractedRaw = raw;
+      const detected = detectPageType({
+        url: raw.url,
+        ogType: raw.ogType,
+        hasProductSchema: raw.hasProductSchema,
+        hasArticleSchema: raw.hasArticleSchema,
+        textSample: raw.text,
+      });
+      updateDetectedTypeUi(detected);
+      return finalizeExtractedPageData(raw, getSelectedPageTypeOverride());
     }
   }
 
-  return { title: nextTitle, url: nextUrl, text: nextText };
+  const detected = detectPageType({ url: nextUrl });
+  updateDetectedTypeUi(detected);
+  return {
+    title: nextTitle,
+    url: nextUrl,
+    pageType: getSelectedPageTypeOverride() ?? detected,
+    text: '',
+    headings: [],
+    products: [],
+  };
 }
 
 async function extractCurrentPage(forceOverwrite = true): Promise<void> {
   if (forceOverwrite) {
+    if (refreshPageBtn) refreshPageBtn.disabled = true;
     applyStatusToUi(await setStatus({ kind: 'saving', message: '페이지 본문을 추출하는 중...' }));
   }
   try {
@@ -362,16 +412,17 @@ async function extractCurrentPage(forceOverwrite = true): Promise<void> {
 
     rawExtractedText = extracted.text;
     const currentDraft = await loadDraft();
-    const shouldAutoTag = !currentDraft.tags.trim();
-    const autoTags = shouldAutoTag
-      ? formatTagsString(extractKeywordTags(extracted.title, extracted.text))
+    const isNewPage = Boolean(extracted.url && extracted.url !== currentDraft.url);
+    const shouldOverwriteAll = forceOverwrite || isNewPage || !currentDraft.tags.trim();
+    const nextTags = shouldOverwriteAll
+      ? formatTagsString(extractKeywordTags(extracted.title, extracted.text, 5, extracted.keywords))
       : currentDraft.tags;
 
     titleInput.value = extracted.title;
     urlInput.value = extracted.url;
     previewInput.value = extracted.text;
-    if (shouldAutoTag) {
-      tagsInput.value = autoTags;
+    if (shouldOverwriteAll) {
+      tagsInput.value = nextTags;
     }
     if (previewMode === 'view') {
       renderMarkdownToElement(markdownPreview, previewInput.value);
@@ -381,7 +432,7 @@ async function extractCurrentPage(forceOverwrite = true): Promise<void> {
       title: extracted.title,
       url: extracted.url,
       content: extracted.text,
-      ...(shouldAutoTag ? { tags: autoTags } : {}),
+      ...(shouldOverwriteAll ? { tags: nextTags } : {}),
     });
     if (forceOverwrite) {
       applyStatusToUi(await setStatus({ kind: 'success', message: '✓ 페이지 본문을 불러왔습니다.' }));
@@ -389,6 +440,10 @@ async function extractCurrentPage(forceOverwrite = true): Promise<void> {
   } catch {
     if (forceOverwrite) {
       applyStatusToUi(await setStatus({ kind: 'error', message: '이 페이지에서는 본문을 직접 추출할 수 없습니다.' }));
+    }
+  } finally {
+    if (forceOverwrite && refreshPageBtn) {
+      refreshPageBtn.disabled = false;
     }
   }
 }
@@ -418,25 +473,41 @@ async function runAiPageSummary(): Promise<void> {
   aiMeta.textContent = '페이지 추출 및 AI 요약 중...';
 
   try {
-    let targetTitle = titleInput.value.trim();
-    let targetUrl = urlInput.value.trim();
-    let targetText = rawExtractedText || previewInput.value.trim();
+    let extractedData: ExtractedPageData | null = null;
 
     try {
       const extracted = await extractActiveTabContent();
       if (extracted) {
-        if (extracted.title) targetTitle = extracted.title;
-        if (extracted.url) targetUrl = extracted.url;
+        extractedData = extracted;
         if (extracted.text) {
           rawExtractedText = extracted.text;
-          targetText = extracted.text;
         }
       }
     } catch {
       // chrome:// 등 스크립트 주입 불가 페이지면 기존 입력/추출 본문 사용
     }
 
-    if (!targetTitle && !targetText) {
+    if (!extractedData) {
+      const targetTitle = titleInput.value.trim();
+      const targetUrl = urlInput.value.trim();
+      const targetText = rawExtractedText || previewInput.value.trim();
+      if (lastExtractedRaw && lastExtractedRaw.url === targetUrl) {
+        extractedData = finalizeExtractedPageData(lastExtractedRaw, getSelectedPageTypeOverride());
+      } else {
+        const detected = detectPageType({ url: targetUrl, textSample: targetText });
+        updateDetectedTypeUi(detected);
+        extractedData = {
+          title: targetTitle,
+          url: targetUrl,
+          pageType: getSelectedPageTypeOverride() ?? detected,
+          text: targetText,
+          headings: [],
+          products: [],
+        };
+      }
+    }
+
+    if (!extractedData.title && !extractedData.text && extractedData.products.length === 0) {
       aiMeta.textContent = '';
       applyStatusToUi(
         await setStatus({ kind: 'error', message: '이 페이지에서 요약할 본문을 추출할 수 없습니다.' }),
@@ -445,30 +516,29 @@ async function runAiPageSummary(): Promise<void> {
     }
 
     const instructions = aiInstructionsInput?.value.trim() || (await loadAiInstructions());
-    const result = await summarizePageAsMarkdown(targetTitle, targetText, instructions);
-    const nextTags = result.tags.length > 0 ? formatTagsString(result.tags) : tagsInput.value;
+    const result = await summarizeExtractedPage(extractedData, instructions);
+    const nextTags = formatTagsString(result.tags);
 
-    titleInput.value = targetTitle;
-    urlInput.value = targetUrl;
+    titleInput.value = extractedData.title;
+    urlInput.value = extractedData.url;
+    tagsInput.value = nextTags;
     previewInput.value = result.markdown;
-    if (result.tags.length > 0) {
-      tagsInput.value = nextTags;
-    }
     if (previewMode === 'view') {
       renderMarkdownToElement(markdownPreview, result.markdown);
     }
 
     await saveDraft({
-      title: targetTitle,
-      url: targetUrl,
+      title: extractedData.title,
+      url: extractedData.url,
+      tags: nextTags,
       content: result.markdown,
-      ...(result.tags.length > 0 ? { tags: nextTags } : {}),
     });
 
+    const typeLabel = getPageTypeLabel(result.pageType);
     aiMeta.textContent =
       result.engine === 'chrome-ai'
-        ? '엔진: Chrome Built-in AI'
-        : '엔진: 로컬 마크다운 요약 · 키워드 태그 자동 생성';
+        ? `${typeLabel} · 엔진: Chrome Built-in AI`
+        : `${typeLabel} · 엔진: 로컬 마크다운 요약 · 정제 키워드 태그`;
   } finally {
     aiSummaryBtn.disabled = false;
   }
@@ -559,7 +629,32 @@ updateExistingInput.addEventListener('change', () => {
 previewModeEditBtn.addEventListener('click', () => setPreviewMode('edit'));
 previewModeViewBtn.addEventListener('click', () => setPreviewMode('view'));
 aiSummaryBtn.addEventListener('click', () => void runAiPageSummary());
+refreshPageBtn?.addEventListener('click', () => {
+  aiMeta.textContent = '';
+  void extractCurrentPage(true);
+});
 savePrimaryBtn.addEventListener('click', () => void saveCurrentClip());
+
+function scheduleTabRefresh(): void {
+  if (tabRefreshTimer !== undefined) {
+    window.clearTimeout(tabRefreshTimer);
+  }
+  tabRefreshTimer = window.setTimeout(() => {
+    tabRefreshTimer = undefined;
+    aiMeta.textContent = '';
+    void extractCurrentPage(false);
+  }, 250);
+}
+
+chrome.tabs?.onActivated?.addListener(() => {
+  scheduleTabRefresh();
+});
+
+chrome.tabs?.onUpdated?.addListener((_tabId, changeInfo, tab) => {
+  if (tab.active && (changeInfo.status === 'complete' || changeInfo.url)) {
+    scheduleTabRefresh();
+  }
+});
 
 aiInstructionsInput?.addEventListener('input', () => {
   if (instructionsSaveTimer !== undefined) {
@@ -615,7 +710,7 @@ onClipperStorageChange((changes) => {
   }
 });
 
-const extensionVersion = chrome.runtime?.getManifest?.().version ?? '0.2.0';
+const extensionVersion = chrome.runtime?.getManifest?.().version ?? '0.3.0';
 if (versionBadge) {
   versionBadge.textContent = `v${extensionVersion}`;
 }
