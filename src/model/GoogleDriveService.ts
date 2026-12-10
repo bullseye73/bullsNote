@@ -195,9 +195,12 @@ class GoogleDriveServiceImpl {
   /** `${attachmentsFolderId}:${noteId}:${sha256}` -> 이미 업로드된 첨부 (세션 내 중복 업로드 방지) */
   private uploadedImageByHash = new Map<string, NoteAttachment>();
 
-  /** 현재 브라우저/기기가 오프라인 상태인지 즉시 판별 */
+  /**
+   * Electron(macOS)에서는 절전 복귀·네트워크 전환 후 navigator.onLine이 실제 인터넷 연결과 무관하게
+   * false로 고착되는 Chromium 버그가 있어 사전 차단을 수행하지 않고 실제 fetch로 연결 여부를 판별한다.
+   */
   isOffline(): boolean {
-    return typeof navigator !== 'undefined' && navigator.onLine === false;
+    return false;
   }
 
   getConfig(): GoogleDriveConfig {

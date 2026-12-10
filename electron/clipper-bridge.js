@@ -122,6 +122,7 @@ function sendJson(res, statusCode, body, corsOrigin) {
     headers['Vary'] = 'Origin';
     headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
     headers['Access-Control-Allow-Headers'] = 'Content-Type, X-BullsNote-Token';
+    headers['Access-Control-Allow-Private-Network'] = 'true';
   }
   res.writeHead(statusCode, headers);
   res.end(JSON.stringify(body));
@@ -209,6 +210,7 @@ function createClipperRequestHandler(getMainWindow, token, version) {
       const headers = {
         'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type, X-BullsNote-Token',
+        'Access-Control-Allow-Private-Network': 'true',
         'Access-Control-Max-Age': '86400',
       };
       if (corsOrigin) {
@@ -243,7 +245,17 @@ function createClipperRequestHandler(getMainWindow, token, version) {
         delivered = true;
       }
 
-      sendJson(res, 200, { ok: true, delivered }, corsOrigin);
+      if (!delivered) {
+        sendJson(
+          res,
+          503,
+          { ok: false, delivered: false, error: 'BullsNote 메인 창이 닫혀 있습니다. 앱 창을 연 뒤 다시 시도해 주세요.' },
+          corsOrigin,
+        );
+        return;
+      }
+
+      sendJson(res, 200, { ok: true, delivered: true }, corsOrigin);
       return;
     }
 

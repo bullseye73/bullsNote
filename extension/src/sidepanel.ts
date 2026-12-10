@@ -566,7 +566,7 @@ async function saveCurrentClip(): Promise<void> {
     };
 
     const res = await sendClip(payload);
-    if (res.ok) {
+    if (res.ok && res.delivered !== false) {
       applyStatusToUi(
         await setStatus({
           kind: 'success',
@@ -576,10 +576,11 @@ async function saveCurrentClip(): Promise<void> {
       await flushPendingClips();
     } else {
       const count = await queueClip(payload);
+      const reason = res.error ? ` (${res.error})` : '';
       applyStatusToUi(
         await setStatus({
           kind: 'queued',
-          message: `⏳ 앱 미실행 — 대기열에 저장됨 (${count}건)`,
+          message: `⏳ 대기열에 저장됨 (${count}건)${reason}`,
         }),
       );
       void chrome.runtime.sendMessage({ type: 'clipper:updateBadge' }).catch(() => {});

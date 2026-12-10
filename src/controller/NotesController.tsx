@@ -2867,12 +2867,6 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
   const syncSupabaseNow = useCallback(async (isSilent = false) => {
     const user = supabaseUserRef.current;
     if (!user) return;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      if (!isSilent) {
-        setSupabaseSyncError('현재 오프라인 상태입니다. 인터넷이 연결되면 자동으로 동기화됩니다.');
-      }
-      return;
-    }
     if (isSupabaseSyncingRef.current) return;
 
     isSupabaseSyncingRef.current = true;
@@ -3018,7 +3012,6 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     const timer = setTimeout(async () => {
       const user = supabaseUserRef.current;
       if (!user || isApplyingSupabaseRemoteRef.current || isSupabaseSyncingRef.current) return;
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
 
       const changedNotes = notes.filter((n) => lastPushedNotesMapRef.current.get(n.id) !== n.updatedAt);
       const changedProjects = projects.filter(

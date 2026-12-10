@@ -222,7 +222,7 @@ saveBtn.addEventListener('click', async () => {
     };
 
     const res = await sendClip(payload);
-    if (res.ok) {
+    if (res.ok && res.delivered !== false) {
       const doneStatus = await setStatus({
         kind: 'success',
         message: getSuccessSaveMessage(currentMode, res.delivered),
@@ -231,9 +231,10 @@ saveBtn.addEventListener('click', async () => {
       await flushPendingClips();
     } else {
       const count = await queueClip(payload);
+      const reason = res.error ? ` (${res.error})` : '';
       const queuedStatus = await setStatus({
         kind: 'queued',
-        message: `⏳ 앱 미실행 — 대기열에 저장됨 (${count}건)`,
+        message: `⏳ 대기열에 저장됨 (${count}건)${reason}`,
       });
       applyStatusToUi(queuedStatus);
     }

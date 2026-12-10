@@ -117,9 +117,6 @@ export class GeminiService {
     init: RequestInit = {},
     timeoutMs = 15_000,
   ): Promise<Response> {
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      throw new Error('현재 오프라인 상태입니다. 인터넷 연결을 확인해주세요.');
-    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {

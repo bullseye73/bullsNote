@@ -487,8 +487,8 @@ describe('electron/clipper-bridge.js', () => {
       },
       JSON.stringify({ mode: 'daily', title: '데일리 메모' }),
     );
-    expect(resNoWin.status).toBe(200);
-    expect(JSON.parse(resNoWin.body)).toEqual({ ok: true, delivered: false });
+    expect(resNoWin.status).toBe(503);
+    expect(JSON.parse(resNoWin.body)).toMatchObject({ ok: false, delivered: false });
   });
 
   it('잘못된 mode와 512KB 초과 본문을 거부한다', async () => {
