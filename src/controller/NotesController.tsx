@@ -1778,9 +1778,14 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         }
         if (supabaseUserRef.current) {
           const uid = supabaseUserRef.current.id;
-          void SupabaseService.softDeleteProjects(uid, Array.from(doomedProjectIds)).catch(() => {});
+          // 실패해도 대기열에 남아 다음 동기화에서 재시도된다 (오프라인 삭제 후 부활 방지)
+          void SupabaseService.deleteWithRetryQueue(uid, 'projects', Array.from(doomedProjectIds)).catch(() => {});
           if (doomedNotes.length > 0) {
-            void SupabaseService.softDeleteNotes(uid, doomedNotes.map((dn) => dn.id)).catch(() => {});
+            void SupabaseService.deleteWithRetryQueue(
+              uid,
+              'notes',
+              doomedNotes.map((dn) => dn.id),
+            ).catch(() => {});
           }
         }
         return remaining;
@@ -1992,7 +1997,10 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           GoogleDriveService.recordDeletedNote(doomedId);
         }
         if (supabaseUserRef.current) {
-          void SupabaseService.softDeleteNotes(supabaseUserRef.current.id, Array.from(doomed)).catch(() => {});
+          // 실패해도 대기열에 남아 다음 동기화에서 재시도된다 (오프라인 삭제 후 부활 방지)
+          void SupabaseService.deleteWithRetryQueue(supabaseUserRef.current.id, 'notes', Array.from(doomed)).catch(
+            () => {},
+          );
         }
         NoteRepository.save(fixed);
         broadcastNoteDelete(id);
@@ -2873,24 +2881,66 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     if (!isSilent) setIsSupabaseSyncing(true);
     setSupabaseSyncError(null);
 
+    const settingsKey = SupabaseService.settingsUpdatedAtStorageKey(user.id);
+
     try {
+      // 1) 이전에 실패한 소프트 삭제를 먼저 재시도 (실패해도 동기화는 계속, 대기열은 유지)
+      try {
+        await SupabaseService.flushPendingDeletes(user.id);
+      } catch {
+        /* 다음 동기화에서 재시도 */
+      }
+      const pendingDeletes = SupabaseService.getPendingDeletes(user.id);
+
       const remote = await SupabaseService.pullAll(user.id);
-      const noteMerge = SupabaseService.mergeNotesWithRemote(notesRef.current, remote.notes);
-      const projMerge = SupabaseService.mergeProjectsWithRemote(projectsRef.current, remote.projects);
-      const ensured = ensureTodoProjectAndGroups(projMerge.projects, noteMerge.notes);
-      const sortedNotes = ensured.notes.sort(sortNotes);
-      const nextProjects = ensured.projects;
+      // 삭제 대기 중인 항목은 원격에 살아 있어도 툼스톤으로 취급
+      const remoteNotes = SupabaseService.maskPendingDeletedRows(remote.notes, pendingDeletes.notes);
+      const remoteProjects = SupabaseService.maskPendingDeletedRows(remote.projects, pendingDeletes.projects);
+
+      // 2) 계정 전환 감지: 이 기기의 로컬 데이터가 다른 계정 것이면 새 계정으로 올리지 않고 원격 데이터로 교체
+      const accountSwitched = SupabaseService.isAccountSwitch(user.id, SupabaseService.getLastSyncedUserId());
+      if (accountSwitched) {
+        try {
+          localStorage.setItem(
+            'bullsnote.supabase.accountSwitchBackup.v1',
+            JSON.stringify({ savedAt: Date.now(), notes: notesRef.current, projects: projectsRef.current }),
+          );
+        } catch {
+          /* 용량 초과 등은 무시 */
+        }
+      }
+
+      const mergeWith = (localNotes: Note[], localProjects: Project[]) => {
+        const noteMerge = SupabaseService.mergeNotesWithRemote(accountSwitched ? [] : localNotes, remoteNotes);
+        const projMerge = SupabaseService.mergeProjectsWithRemote(
+          accountSwitched ? [] : localProjects,
+          remoteProjects,
+        );
+        const ensured = ensureTodoProjectAndGroups(projMerge.projects, noteMerge.notes);
+        return {
+          noteMerge,
+          projMerge,
+          sortedNotes: ensured.notes.sort(sortNotes),
+          nextProjects: ensured.projects,
+        };
+      };
+
+      const baseNotes = notesRef.current;
+      const baseProjects = projectsRef.current;
+      const { noteMerge, projMerge, sortedNotes, nextProjects } = mergeWith(baseNotes, baseProjects);
 
       isApplyingSupabaseRemoteRef.current = true;
-      setNotes(sortedNotes);
-      setProjects(nextProjects);
+      // 렌더 전에 큐에 쌓인 로컬 편집이 있으면 그 최신 상태 기준으로 다시 병합해 덮어쓰기를 막는다
+      setNotes((prev) => (prev === baseNotes ? sortedNotes : mergeWith(prev, projectsRef.current).sortedNotes));
+      setProjects((prev) => (prev === baseProjects ? nextProjects : mergeWith(notesRef.current, prev).nextProjects));
       NoteRepository.save(sortedNotes);
       NoteRepository.saveProjects(nextProjects);
 
       // 설정 동기화 (todoStatusLabels / customTodoStatuses)
       const localSettingsUpdatedAt = (() => {
+        if (accountSwitched) return 0;
         try {
-          return Number(localStorage.getItem('bullsnote.supabase.settingsUpdatedAt') || '0');
+          return Number(localStorage.getItem(settingsKey) || '0');
         } catch {
           return 0;
         }
@@ -2911,7 +2961,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
             saveCustomTodoStatuses(nextCustomStatuses);
           }
           try {
-            localStorage.setItem('bullsnote.supabase.settingsUpdatedAt', String(remoteUpdatedAt));
+            localStorage.setItem(settingsKey, String(remoteUpdatedAt));
           } catch {
             /* ignore */
           }
@@ -2950,6 +3000,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         customTodoStatuses: nextCustomStatuses,
       });
 
+      SupabaseService.setLastSyncedUserId(user.id);
       setLastSupabaseSyncedAt(Date.now());
     } catch (err) {
       const msg = SupabaseService.formatSupabaseError(err);
@@ -3012,6 +3063,9 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     const timer = setTimeout(async () => {
       const user = supabaseUserRef.current;
       if (!user || isApplyingSupabaseRemoteRef.current || isSupabaseSyncingRef.current) return;
+      // 이 계정으로 전체 동기화가 한 번도 성공하지 않았다면(계정 전환 직후 등) 증분 푸시를 하지 않는다.
+      // 그렇지 않으면 이전 계정의 로컬 노트가 새 계정으로 올라갈 수 있다.
+      if (SupabaseService.getLastSyncedUserId() !== user.id) return;
 
       const changedNotes = notes.filter((n) => lastPushedNotesMapRef.current.get(n.id) !== n.updatedAt);
       const changedProjects = projects.filter(
@@ -3044,7 +3098,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           await SupabaseService.upsertSettings(user.id, { ...settingsPayload, updatedAt: now });
           lastPushedSettingsHashRef.current = settingsHash;
           try {
-            localStorage.setItem('bullsnote.supabase.settingsUpdatedAt', String(now));
+            localStorage.setItem(SupabaseService.settingsUpdatedAtStorageKey(user.id), String(now));
           } catch {
             /* ignore */
           }
@@ -3139,6 +3193,23 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const logoutSupabase = useCallback(async () => {
+    // 로그아웃 전에 아직 올라가지 않은 변경을 최대한 올려 둔다 (다른 계정 로그인 시 로컬은 원격으로 교체되므로)
+    const user = supabaseUserRef.current;
+    if (user && SupabaseService.getLastSyncedUserId() === user.id) {
+      try {
+        const changedNotes = notesRef.current.filter(
+          (n) => lastPushedNotesMapRef.current.get(n.id) !== n.updatedAt,
+        );
+        const changedProjects = projectsRef.current.filter(
+          (p) => lastPushedProjectsMapRef.current.get(p.id) !== p.updatedAt,
+        );
+        await SupabaseService.flushPendingDeletes(user.id);
+        if (changedNotes.length > 0) await SupabaseService.upsertNotes(user.id, changedNotes);
+        if (changedProjects.length > 0) await SupabaseService.upsertProjects(user.id, changedProjects);
+      } catch {
+        /* 오프라인 등: 로컬 데이터는 그대로 남고, 같은 계정으로 다시 로그인하면 병합된다 */
+      }
+    }
     await SupabaseService.signOut();
     setSupabaseUser(null);
     supabaseUserRef.current = null;
