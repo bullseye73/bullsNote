@@ -27,8 +27,14 @@ import {
   getLastSyncedUserId,
   getPendingDeletes,
   isAccountSwitch,
+  getLoggedOutAt,
   maskPendingDeletedRows,
   mergeNotesWithRemote,
+  pickItemsCreatedAfter,
+  saveAccountSwitchBackup,
+  setLoggedOutAt,
+  softDeleteNotes,
+  upsertNotes,
   saveSupabaseConfig,
   setLastSyncedUserId,
   settingsUpdatedAtStorageKey,
@@ -171,6 +177,90 @@ describe('Supabase 동기화 안정성', () => {
 
     it('설정 동기화 기준 시각 키는 사용자별로 다르다', () => {
       expect(settingsUpdatedAtStorageKey('u1')).not.toBe(settingsUpdatedAtStorageKey('u2'));
+    });
+  });
+
+  describe('교차 검토 반영', () => {
+    const remote = (id: string, updated_at: number, deleted: boolean) => ({
+      id,
+      data: { ...createEmptyNote({ id, title: id }), updatedAt: updated_at },
+      updated_at,
+      deleted,
+    });
+
+    it('같은 id 원격 행이 중복되면 노트가 두 번 생기지 않는다', () => {
+      const res = mergeNotesWithRemote([], [remote('a', 1000, false), remote('a', 1000, false)]);
+      expect(res.notes.map((n) => n.id)).toEqual(['a']);
+    });
+
+    it('같은 시각의 [활성, 툼스톤] 중복이면 툼스톤을 우선해 되살아나지 않는다', () => {
+      const res = mergeNotesWithRemote([], [remote('a', 1000, false), remote('a', 1000, true)]);
+      expect(res.notes).toEqual([]);
+    });
+
+    it('중복 중 더 최신 행을 쓴다', () => {
+      const res = mergeNotesWithRemote([], [remote('a', 2000, false), remote('a', 1000, true)]);
+      expect(res.notes.map((n) => n.id)).toEqual(['a']);
+    });
+
+    it('Supabase 설정이 없으면 삭제 대기열을 비우지 않는다', async () => {
+      saveSupabaseConfig('', '');
+      await expect(deleteWithRetryQueue('u1', 'notes', ['n1'])).rejects.toThrow();
+      expect(getPendingDeletes('u1').notes).toEqual(['n1']);
+      await expect(flushPendingDeletes('u1')).rejects.toThrow();
+      expect(getPendingDeletes('u1').notes).toEqual(['n1']);
+    });
+
+    it('upsert 배치에서 같은 id는 하나만 보낸다', async () => {
+      mockUpsert.mockResolvedValue({ error: null });
+      const n1 = { ...createEmptyNote({ id: 'n1', title: 'v1' }), updatedAt: 1 };
+      const n1b = { ...n1, title: 'v2', updatedAt: 2 };
+      await upsertNotes('u1', [n1, n1b]);
+      const rows = mockUpsert.mock.calls[0][0] as Array<{ id: string; data: { title: string } }>;
+      expect(rows).toHaveLength(1);
+      expect(rows[0].data.title).toBe('v2');
+
+      mockUpsert.mockClear();
+      await softDeleteNotes('u1', ['x', 'x']);
+      expect(mockUpsert.mock.calls[0][0]).toHaveLength(1);
+    });
+
+    it('소프트 삭제는 150개 단위로 나눠 보낸다', async () => {
+      mockUpsert.mockResolvedValue({ error: null });
+      await softDeleteNotes('u1', Array.from({ length: 301 }, (_, i) => `n${i}`));
+      expect(mockUpsert).toHaveBeenCalledTimes(3);
+    });
+
+    it('pageSize가 0 이하면 무한 루프 대신 예외를 던진다', async () => {
+      await expect(fetchAllPages(async () => ({ data: [], error: null }), 0)).rejects.toThrow();
+    });
+
+    it('로그아웃 이후 게스트로 만든 항목만 새 계정으로 가져간다', () => {
+      setLoggedOutAt(5000);
+      expect(getLoggedOutAt()).toBe(5000);
+      const items = [
+        { id: 'old', createdAt: 4000 },
+        { id: 'guest', createdAt: 6000 },
+      ];
+      expect(pickItemsCreatedAfter(items, getLoggedOutAt()).map((i) => i.id)).toEqual(['guest']);
+      expect(pickItemsCreatedAfter(items, null)).toEqual([]);
+    });
+
+    it('계정 전환 백업은 이전 사용자별로 저장되고, 저장 실패 시 false를 돌려준다', () => {
+      expect(saveAccountSwitchBackup('uA', { notes: [] })).toBe(true);
+      expect([...lsStore.keys()].some((k) => k.endsWith(':uA'))).toBe(true);
+
+      Object.defineProperty(globalThis, 'localStorage', {
+        value: {
+          getItem: () => null,
+          setItem: () => {
+            throw new Error('QuotaExceededError');
+          },
+          removeItem: () => {},
+        },
+        configurable: true,
+      });
+      expect(saveAccountSwitchBackup('uA', { notes: [] })).toBe(false);
     });
   });
 });

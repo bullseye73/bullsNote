@@ -2898,24 +2898,50 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       const remoteProjects = SupabaseService.maskPendingDeletedRows(remote.projects, pendingDeletes.projects);
 
       // 2) 계정 전환 감지: 이 기기의 로컬 데이터가 다른 계정 것이면 새 계정으로 올리지 않고 원격 데이터로 교체
-      const accountSwitched = SupabaseService.isAccountSwitch(user.id, SupabaseService.getLastSyncedUserId());
-      if (accountSwitched) {
-        try {
-          localStorage.setItem(
-            'bullsnote.supabase.accountSwitchBackup.v1',
-            JSON.stringify({ savedAt: Date.now(), notes: notesRef.current, projects: projectsRef.current }),
+      const previousUserId = SupabaseService.getLastSyncedUserId();
+      const accountSwitched = SupabaseService.isAccountSwitch(user.id, previousUserId);
+      // 로그아웃 후 게스트로 새로 만든 항목은 새 계정으로 가져간다
+      const loggedOutAt = SupabaseService.getLoggedOutAt();
+      if (accountSwitched && previousUserId) {
+        const saved = SupabaseService.saveAccountSwitchBackup(previousUserId, {
+          notes: notesRef.current,
+          projects: projectsRef.current,
+        });
+        if (!saved) {
+          // 백업 없이 로컬을 교체하면 이전 계정의 미전송 편집이 사라질 수 있으므로 중단
+          throw new Error(
+            '다른 계정으로 전환하기 전에 이 기기의 노트를 백업하지 못해 동기화를 중단했습니다. 이전 계정으로 다시 로그인해 동기화한 뒤 전환해주세요.',
           );
-        } catch {
-          /* 용량 초과 등은 무시 */
         }
       }
 
       const mergeWith = (localNotes: Note[], localProjects: Project[]) => {
-        const noteMerge = SupabaseService.mergeNotesWithRemote(accountSwitched ? [] : localNotes, remoteNotes);
-        const projMerge = SupabaseService.mergeProjectsWithRemote(
-          accountSwitched ? [] : localProjects,
-          remoteProjects,
-        );
+        let carriedNotes = localNotes;
+        let carriedProjects = localProjects;
+        if (accountSwitched) {
+          carriedProjects = SupabaseService.pickItemsCreatedAfter(localProjects, loggedOutAt);
+          const keptProjectIds = new Set([
+            ...carriedProjects.map((p) => p.id),
+            ...remoteProjects.filter((r) => !r.deleted).map((r) => r.id),
+          ]);
+          // 이전 계정 폴더에 만든 게스트 노트는 기본 폴더로 옮겨 고아가 되지 않게 한다
+          const guestNotes = SupabaseService.pickItemsCreatedAfter(localNotes, loggedOutAt);
+          const keptNoteIds = new Set([
+            ...guestNotes.map((n) => n.id),
+            ...remoteNotes.filter((r) => !r.deleted).map((r) => r.id),
+          ]);
+          carriedNotes = guestNotes.map((n) => {
+            if (!keptProjectIds.has(n.projectId || DEFAULT_PROJECT_ID)) {
+              return { ...n, projectId: DEFAULT_PROJECT_ID, parentId: null };
+            }
+            if (n.parentId && !keptNoteIds.has(n.parentId)) {
+              return { ...n, parentId: null };
+            }
+            return n;
+          });
+        }
+        const noteMerge = SupabaseService.mergeNotesWithRemote(carriedNotes, remoteNotes);
+        const projMerge = SupabaseService.mergeProjectsWithRemote(carriedProjects, remoteProjects);
         const ensured = ensureTodoProjectAndGroups(projMerge.projects, noteMerge.notes);
         return {
           noteMerge,
@@ -3001,6 +3027,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       });
 
       SupabaseService.setLastSyncedUserId(user.id);
+      SupabaseService.clearLoggedOutAt();
       setLastSupabaseSyncedAt(Date.now());
     } catch (err) {
       const msg = SupabaseService.formatSupabaseError(err);
@@ -3211,6 +3238,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       }
     }
     await SupabaseService.signOut();
+    SupabaseService.setLoggedOutAt(Date.now());
     setSupabaseUser(null);
     supabaseUserRef.current = null;
     lastPushedNotesMapRef.current.clear();
