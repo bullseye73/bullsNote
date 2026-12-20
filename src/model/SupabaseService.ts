@@ -442,6 +442,19 @@ export async function signOut(): Promise<{ success: boolean; error?: string }> {
   }
 }
 
+/**
+ * 같은 id의 원격 행이 중복으로 오면(페이지 경계에서 행이 밀린 경우 등) 하나만 고른다.
+ * 더 최신(updated_at) 행을 쓰고, 같은 시각이면 삭제 툼스톤을 우선해 삭제된 항목이 되살아나지 않게 한다.
+ */
+function pickRemoteRow<T extends { updated_at: number; deleted: boolean }>(prev: T | undefined, next: T): T {
+  if (!prev) return next;
+  const prevAt = Number(prev.updated_at || 0);
+  const nextAt = Number(next.updated_at || 0);
+  if (nextAt > prevAt) return next;
+  if (nextAt < prevAt) return prev;
+  return next.deleted ? next : prev;
+}
+
 export function mergeNotesWithRemote(
   localNotes: Note[],
   remoteRows: RemoteNoteRow[],
@@ -449,7 +462,7 @@ export function mergeNotesWithRemote(
   const remoteMap = new Map<string, RemoteNoteRow>();
   for (const row of remoteRows) {
     if (row && typeof row.id === 'string') {
-      remoteMap.set(row.id, row);
+      remoteMap.set(row.id, pickRemoteRow(remoteMap.get(row.id), row));
     }
   }
 
@@ -497,8 +510,7 @@ export function mergeNotesWithRemote(
     }
   }
 
-  for (const remote of remoteRows) {
-    if (!remote || typeof remote.id !== 'string') continue;
+  for (const remote of remoteMap.values()) {
     if (localMap.has(remote.id) || remote.deleted) continue;
     if (remote.data && typeof remote.data === 'object') {
       const remoteUpdatedAt = Number(remote.updated_at || remote.data.updatedAt || Date.now());
@@ -527,7 +539,7 @@ export function mergeProjectsWithRemote(
   const remoteMap = new Map<string, RemoteProjectRow>();
   for (const row of remoteRows) {
     if (row && typeof row.id === 'string') {
-      remoteMap.set(row.id, row);
+      remoteMap.set(row.id, pickRemoteRow(remoteMap.get(row.id), row));
     }
   }
 
@@ -573,8 +585,7 @@ export function mergeProjectsWithRemote(
     }
   }
 
-  for (const remote of remoteRows) {
-    if (!remote || typeof remote.id !== 'string') continue;
+  for (const remote of remoteMap.values()) {
     if (localMap.has(remote.id) || remote.deleted) continue;
     if (remote.data && typeof remote.data === 'object') {
       const remoteUpdatedAt = Number(remote.updated_at || remote.data.updatedAt || Date.now());
@@ -589,6 +600,33 @@ export function mergeProjectsWithRemote(
   return { projects: merged, toPush };
 }
 
+/** PostgREST 기본 max-rows(1000)보다 작게 잡아 한 페이지가 잘리지 않도록 한다. */
+export const PULL_PAGE_SIZE = 500;
+
+type PageResult<T> = { data: T[] | null; error: unknown };
+
+/**
+ * range()로 페이지를 끝까지 읽는다. 마지막 페이지가 pageSize보다 작으면 종료.
+ * 정렬 키(id)를 고정해야 페이지 사이에 행이 겹치거나 빠지지 않는다.
+ */
+export async function fetchAllPages<T>(
+  fetchPage: (from: number, to: number) => PromiseLike<PageResult<T>>,
+  pageSize: number = PULL_PAGE_SIZE,
+): Promise<T[]> {
+  if (!Number.isFinite(pageSize) || pageSize <= 0) {
+    throw new Error('pageSize는 1 이상이어야 합니다.');
+  }
+  const all: T[] = [];
+  for (let from = 0; ; from += pageSize) {
+    const { data, error } = await fetchPage(from, from + pageSize - 1);
+    if (error) throw new Error(formatSupabaseError(error));
+    const rows = data ?? [];
+    all.push(...rows);
+    if (rows.length < pageSize) break;
+  }
+  return all;
+}
+
 export async function pullAll(userId: string): Promise<{
   notes: RemoteNoteRow[];
   projects: RemoteProjectRow[];
@@ -599,9 +637,23 @@ export async function pullAll(userId: string): Promise<{
     throw new Error('Supabase가 설정되지 않았습니다.');
   }
 
-  const [notesRes, projectsRes, settingsRes] = await Promise.all([
-    client.from('bullsnote_notes').select('id, user_id, data, updated_at, deleted').eq('user_id', userId),
-    client.from('bullsnote_projects').select('id, user_id, data, updated_at, deleted').eq('user_id', userId),
+  const [notes, projects, settingsRes] = await Promise.all([
+    fetchAllPages<RemoteNoteRow>((from, to) =>
+      client
+        .from('bullsnote_notes')
+        .select('id, user_id, data, updated_at, deleted')
+        .eq('user_id', userId)
+        .order('id', { ascending: true })
+        .range(from, to) as unknown as PromiseLike<PageResult<RemoteNoteRow>>,
+    ),
+    fetchAllPages<RemoteProjectRow>((from, to) =>
+      client
+        .from('bullsnote_projects')
+        .select('id, user_id, data, updated_at, deleted')
+        .eq('user_id', userId)
+        .order('id', { ascending: true })
+        .range(from, to) as unknown as PromiseLike<PageResult<RemoteProjectRow>>,
+    ),
     client
       .from('bullsnote_settings')
       .select('user_id, data, updated_at, deleted')
@@ -609,26 +661,275 @@ export async function pullAll(userId: string): Promise<{
       .maybeSingle(),
   ]);
 
-  if (notesRes.error) throw new Error(formatSupabaseError(notesRes.error));
-  if (projectsRes.error) throw new Error(formatSupabaseError(projectsRes.error));
   if (settingsRes.error) throw new Error(formatSupabaseError(settingsRes.error));
 
   return {
-    notes: (notesRes.data ?? []) as RemoteNoteRow[],
-    projects: (projectsRes.data ?? []) as RemoteProjectRow[],
+    notes,
+    projects,
     settings: (settingsRes.data ?? null) as RemoteSettingsRow | null,
   };
 }
 
+// --- 삭제 대기열: 소프트 삭제 요청이 실패(오프라인 등)해도 다음 동기화에서 재시도하고,
+//     그 사이 원격에 남은 행이 로컬로 되살아나지 않도록 병합에서 제외한다. ---
+export const PENDING_DELETES_STORAGE_PREFIX = 'bullsnote.supabase.pendingDeletes.v1:';
+
+export interface PendingDeletes {
+  notes: string[];
+  projects: string[];
+}
+
+function pendingDeletesKey(userId: string): string {
+  return PENDING_DELETES_STORAGE_PREFIX + userId;
+}
+
+export function getPendingDeletes(userId: string): PendingDeletes {
+  const empty: PendingDeletes = { notes: [], projects: [] };
+  if (typeof localStorage === 'undefined' || !userId) return empty;
+  try {
+    const raw = localStorage.getItem(pendingDeletesKey(userId));
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw) as Partial<PendingDeletes>;
+    const clean = (v: unknown) =>
+      Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.length > 0) : [];
+    return { notes: clean(parsed.notes), projects: clean(parsed.projects) };
+  } catch {
+    return empty;
+  }
+}
+
+function savePendingDeletes(userId: string, pending: PendingDeletes): void {
+  if (typeof localStorage === 'undefined' || !userId) return;
+  try {
+    if (pending.notes.length === 0 && pending.projects.length === 0) {
+      localStorage.removeItem(pendingDeletesKey(userId));
+    } else {
+      localStorage.setItem(pendingDeletesKey(userId), JSON.stringify(pending));
+    }
+  } catch {
+    /* quota 등 저장 실패는 무시 (기존 동작과 동일하게 즉시 삭제 시도는 계속됨) */
+  }
+}
+
+export function addPendingDeletes(userId: string, kind: keyof PendingDeletes, ids: string[]): void {
+  if (ids.length === 0) return;
+  const pending = getPendingDeletes(userId);
+  const set = new Set(pending[kind]);
+  for (const id of ids) set.add(id);
+  pending[kind] = Array.from(set);
+  savePendingDeletes(userId, pending);
+}
+
+export function removePendingDeletes(userId: string, kind: keyof PendingDeletes, ids: string[]): void {
+  if (ids.length === 0) return;
+  const pending = getPendingDeletes(userId);
+  const done = new Set(ids);
+  pending[kind] = pending[kind].filter((id) => !done.has(id));
+  savePendingDeletes(userId, pending);
+}
+
+/** 대기열에 넣은 뒤 즉시 소프트 삭제를 시도하고, 성공한 항목만 대기열에서 뺀다. */
+export async function deleteWithRetryQueue(
+  userId: string,
+  kind: keyof PendingDeletes,
+  ids: string[],
+): Promise<void> {
+  const unique = Array.from(new Set(ids));
+  if (unique.length === 0) return;
+  addPendingDeletes(userId, kind, unique);
+  requireClientForDelete();
+  if (kind === 'notes') await softDeleteNotes(userId, unique);
+  else await softDeleteProjects(userId, unique);
+  removePendingDeletes(userId, kind, unique);
+}
+
+/** 클라이언트가 없으면 서버에 반영할 수 없으므로 대기열을 비우지 않도록 예외를 던진다. */
+function requireClientForDelete(): void {
+  if (!getSupabaseClient()) {
+    throw new Error('Supabase가 설정되지 않아 삭제를 서버에 반영하지 못했습니다.');
+  }
+}
+
+/** 대기 중인 삭제를 모두 서버에 반영한다. 실패하면 대기열은 그대로 남는다. */
+export async function flushPendingDeletes(userId: string): Promise<void> {
+  const pending = getPendingDeletes(userId);
+  if (pending.notes.length === 0 && pending.projects.length === 0) return;
+  requireClientForDelete();
+  if (pending.notes.length > 0) {
+    await softDeleteNotes(userId, pending.notes);
+    removePendingDeletes(userId, 'notes', pending.notes);
+  }
+  if (pending.projects.length > 0) {
+    await softDeleteProjects(userId, pending.projects);
+    removePendingDeletes(userId, 'projects', pending.projects);
+  }
+}
+
+/** 삭제 대기 중인 ID의 원격 행을 툼스톤으로 취급해, 병합 시 로컬로 되살아나지 않게 한다. */
+export function maskPendingDeletedRows<T extends { id: string; deleted: boolean; updated_at: number }>(
+  rows: T[],
+  pendingIds: string[],
+): T[] {
+  if (pendingIds.length === 0) return rows;
+  const pending = new Set(pendingIds);
+  return rows.map((row) =>
+    row && pending.has(row.id) ? { ...row, deleted: true, updated_at: Number.MAX_SAFE_INTEGER } : row,
+  );
+}
+
+// --- 계정 전환 감지: 이 기기에서 마지막으로 클라우드 동기화한 사용자 ---
+export const LAST_SYNCED_USER_STORAGE_KEY = 'bullsnote.supabase.lastSyncedUserId.v1';
+
+export function getLastSyncedUserId(): string | null {
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    return localStorage.getItem(LAST_SYNCED_USER_STORAGE_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function setLastSyncedUserId(userId: string): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(LAST_SYNCED_USER_STORAGE_KEY, userId);
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * 이 기기의 로컬 데이터가 다른 계정의 것인지 판단한다.
+ * 한 번도 동기화한 적 없으면(게스트 → 첫 로그인) 로컬 데이터를 계정으로 올리는 기존 동작을 유지한다.
+ */
+export function isAccountSwitch(currentUserId: string, lastSyncedUserId: string | null): boolean {
+  return Boolean(lastSyncedUserId) && lastSyncedUserId !== currentUserId;
+}
+
+// --- 로그아웃 시각: 로그아웃 후 게스트로 만든 항목은 다음 계정으로 가져가고, 이전 계정 데이터만 걸러낸다 ---
+export const LOGGED_OUT_AT_STORAGE_KEY = 'bullsnote.supabase.loggedOutAt.v1';
+
+export function setLoggedOutAt(ts: number): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(LOGGED_OUT_AT_STORAGE_KEY, String(ts));
+  } catch {
+    /* ignore */
+  }
+}
+
+export function getLoggedOutAt(): number | null {
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    const n = Number(localStorage.getItem(LOGGED_OUT_AT_STORAGE_KEY) || '');
+    return Number.isFinite(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearLoggedOutAt(): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.removeItem(LOGGED_OUT_AT_STORAGE_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 계정 전환 시 새 계정으로 가져갈 항목: 로그아웃 이후 게스트 상태에서 새로 만든 것만. */
+export function pickItemsCreatedAfter<T extends { createdAt?: number }>(items: T[], since: number | null): T[] {
+  if (since === null) return [];
+  return items.filter((it) => Number(it.createdAt || 0) > since);
+}
+
+export const ACCOUNT_SWITCH_BACKUP_PREFIX = 'bullsnote.supabase.accountSwitchBackup.v1:';
+export const ACCOUNT_SWITCH_BACKUP_INDEX_KEY = 'bullsnote.supabase.accountSwitchBackupIndex.v1';
+/** 보관할 계정 전환 백업 개수 (localStorage 용량 보호) */
+export const MAX_ACCOUNT_SWITCH_BACKUPS = 3;
+
+function readBackupIndex(): string[] {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(ACCOUNT_SWITCH_BACKUP_INDEX_KEY) || '[]');
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeBackupIndex(ids: string[]): void {
+  try {
+    localStorage.setItem(ACCOUNT_SWITCH_BACKUP_INDEX_KEY, JSON.stringify(ids));
+  } catch {
+    /* ignore */
+  }
+}
+
+function removeBackup(userId: string): void {
+  try {
+    localStorage.removeItem(ACCOUNT_SWITCH_BACKUP_PREFIX + userId);
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * 계정 전환으로 로컬 데이터를 원격 데이터로 바꾸기 전에 이전 계정의 로컬 데이터를 보관한다.
+ * 최근 MAX_ACCOUNT_SWITCH_BACKUPS개만 남기고, 용량이 부족하면 오래된 백업부터 지우고 다시 시도한다.
+ * 그래도 저장하지 못하면 false를 돌려주며, 호출 측은 교체를 중단해야 한다.
+ */
+export function saveAccountSwitchBackup(previousUserId: string, payload: unknown): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  let serialized: string;
+  try {
+    serialized = JSON.stringify({ savedAt: Date.now(), payload });
+  } catch {
+    return false;
+  }
+
+  // 최신 순서 유지: 같은 계정의 이전 백업은 이번 것으로 대체
+  const index = readBackupIndex().filter((id) => id !== previousUserId);
+  for (;;) {
+    try {
+      localStorage.setItem(ACCOUNT_SWITCH_BACKUP_PREFIX + previousUserId, serialized);
+      break;
+    } catch {
+      const oldest = index.shift();
+      if (!oldest) return false;
+      removeBackup(oldest);
+    }
+  }
+  index.push(previousUserId);
+  while (index.length > MAX_ACCOUNT_SWITCH_BACKUPS) {
+    const oldest = index.shift();
+    if (oldest) removeBackup(oldest);
+  }
+  writeBackupIndex(index);
+  return true;
+}
+
+/** 설정 동기화 기준 시각을 사용자별로 분리한다. */
+export function settingsUpdatedAtStorageKey(userId: string): string {
+  return `bullsnote.supabase.settingsUpdatedAt:${userId}`;
+}
+
 const UPSERT_CHUNK_SIZE = 150;
+
+/** 한 upsert 배치에 같은 id가 두 번 실리면 Postgres가 ON CONFLICT 오류를 내므로 마지막 것만 남긴다. */
+function dedupeById<T extends { id: string }>(items: T[]): T[] {
+  const map = new Map<string, T>();
+  for (const it of items) map.set(it.id, it);
+  return Array.from(map.values());
+}
 
 export async function upsertNotes(userId: string, notes: Note[]): Promise<void> {
   if (notes.length === 0) return;
   const client = getSupabaseClient();
   if (!client) return;
 
-  for (let i = 0; i < notes.length; i += UPSERT_CHUNK_SIZE) {
-    const chunk = notes.slice(i, i + UPSERT_CHUNK_SIZE).map((n) => ({
+  const uniqueNotes = dedupeById(notes);
+  for (let i = 0; i < uniqueNotes.length; i += UPSERT_CHUNK_SIZE) {
+    const chunk = uniqueNotes.slice(i, i + UPSERT_CHUNK_SIZE).map((n) => ({
       user_id: userId,
       id: n.id,
       data: n,
@@ -646,15 +947,18 @@ export async function softDeleteNotes(userId: string, ids: string[]): Promise<vo
   if (!client) return;
 
   const now = Date.now();
-  const rows = ids.map((id) => ({
-    user_id: userId,
-    id,
-    data: {},
-    updated_at: now,
-    deleted: true,
-  }));
-  const { error } = await client.from('bullsnote_notes').upsert(rows, { onConflict: 'user_id,id' });
-  if (error) throw new Error(formatSupabaseError(error));
+  const unique = Array.from(new Set(ids));
+  for (let i = 0; i < unique.length; i += UPSERT_CHUNK_SIZE) {
+    const rows = unique.slice(i, i + UPSERT_CHUNK_SIZE).map((id) => ({
+      user_id: userId,
+      id,
+      data: {},
+      updated_at: now,
+      deleted: true,
+    }));
+    const { error } = await client.from('bullsnote_notes').upsert(rows, { onConflict: 'user_id,id' });
+    if (error) throw new Error(formatSupabaseError(error));
+  }
 }
 
 export async function upsertProjects(userId: string, projects: Project[]): Promise<void> {
@@ -662,7 +966,7 @@ export async function upsertProjects(userId: string, projects: Project[]): Promi
   const client = getSupabaseClient();
   if (!client) return;
 
-  const rows = projects.map((p) => ({
+  const rows = dedupeById(projects).map((p) => ({
     user_id: userId,
     id: p.id,
     data: p,
@@ -679,15 +983,18 @@ export async function softDeleteProjects(userId: string, ids: string[]): Promise
   if (!client) return;
 
   const now = Date.now();
-  const rows = ids.map((id) => ({
-    user_id: userId,
-    id,
-    data: {},
-    updated_at: now,
-    deleted: true,
-  }));
-  const { error } = await client.from('bullsnote_projects').upsert(rows, { onConflict: 'user_id,id' });
-  if (error) throw new Error(formatSupabaseError(error));
+  const unique = Array.from(new Set(ids));
+  for (let i = 0; i < unique.length; i += UPSERT_CHUNK_SIZE) {
+    const rows = unique.slice(i, i + UPSERT_CHUNK_SIZE).map((id) => ({
+      user_id: userId,
+      id,
+      data: {},
+      updated_at: now,
+      deleted: true,
+    }));
+    const { error } = await client.from('bullsnote_projects').upsert(rows, { onConflict: 'user_id,id' });
+    if (error) throw new Error(formatSupabaseError(error));
+  }
 }
 
 export async function upsertSettings(userId: string, settings: SupabaseSettingsPayload): Promise<void> {
@@ -730,4 +1037,20 @@ export const SupabaseService = {
   upsertProjects,
   softDeleteProjects,
   upsertSettings,
+  fetchAllPages,
+  getPendingDeletes,
+  addPendingDeletes,
+  removePendingDeletes,
+  deleteWithRetryQueue,
+  flushPendingDeletes,
+  maskPendingDeletedRows,
+  getLastSyncedUserId,
+  setLastSyncedUserId,
+  isAccountSwitch,
+  settingsUpdatedAtStorageKey,
+  setLoggedOutAt,
+  getLoggedOutAt,
+  clearLoggedOutAt,
+  pickItemsCreatedAfter,
+  saveAccountSwitchBackup,
 };
