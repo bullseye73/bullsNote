@@ -263,4 +263,39 @@ describe('Supabase 동기화 안정성', () => {
       expect(saveAccountSwitchBackup('uA', { notes: [] })).toBe(false);
     });
   });
+
+  describe('계정 전환 백업 정리', () => {
+    it(`백업은 최근 3개 계정만 남긴다`, () => {
+      for (const uid of ['u1', 'u2', 'u3', 'u4']) {
+        expect(saveAccountSwitchBackup(uid, { notes: [] })).toBe(true);
+      }
+      const backupKeys = [...lsStore.keys()].filter((k) => k.includes('accountSwitchBackup.v1:'));
+      expect(backupKeys.map((k) => k.split(':').pop()).sort()).toEqual(['u2', 'u3', 'u4']);
+    });
+
+    it('용량이 부족하면 오래된 백업을 지우고 다시 저장한다', () => {
+      saveAccountSwitchBackup('old', { notes: [] });
+      let failOnce = true;
+      const store = lsStore;
+      Object.defineProperty(globalThis, 'localStorage', {
+        value: {
+          getItem: (k: string) => store.get(k) ?? null,
+          setItem: (k: string, v: string) => {
+            if (k.endsWith(':new') && failOnce) {
+              failOnce = false;
+              throw new Error('QuotaExceededError');
+            }
+            store.set(k, v);
+          },
+          removeItem: (k: string) => {
+            store.delete(k);
+          },
+        },
+        configurable: true,
+      });
+      expect(saveAccountSwitchBackup('new', { notes: [] })).toBe(true);
+      expect([...store.keys()].some((k) => k.endsWith('accountSwitchBackup.v1:old'))).toBe(false);
+      expect([...store.keys()].some((k) => k.endsWith('accountSwitchBackup.v1:new'))).toBe(true);
+    });
+  });
 });

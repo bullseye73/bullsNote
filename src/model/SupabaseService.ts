@@ -844,22 +844,68 @@ export function pickItemsCreatedAfter<T extends { createdAt?: number }>(items: T
 }
 
 export const ACCOUNT_SWITCH_BACKUP_PREFIX = 'bullsnote.supabase.accountSwitchBackup.v1:';
+export const ACCOUNT_SWITCH_BACKUP_INDEX_KEY = 'bullsnote.supabase.accountSwitchBackupIndex.v1';
+/** 보관할 계정 전환 백업 개수 (localStorage 용량 보호) */
+export const MAX_ACCOUNT_SWITCH_BACKUPS = 3;
+
+function readBackupIndex(): string[] {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(ACCOUNT_SWITCH_BACKUP_INDEX_KEY) || '[]');
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeBackupIndex(ids: string[]): void {
+  try {
+    localStorage.setItem(ACCOUNT_SWITCH_BACKUP_INDEX_KEY, JSON.stringify(ids));
+  } catch {
+    /* ignore */
+  }
+}
+
+function removeBackup(userId: string): void {
+  try {
+    localStorage.removeItem(ACCOUNT_SWITCH_BACKUP_PREFIX + userId);
+  } catch {
+    /* ignore */
+  }
+}
 
 /**
  * 계정 전환으로 로컬 데이터를 원격 데이터로 바꾸기 전에 이전 계정의 로컬 데이터를 보관한다.
- * 저장에 실패하면(용량 초과 등) false를 돌려주며, 호출 측은 교체를 중단해야 한다.
+ * 최근 MAX_ACCOUNT_SWITCH_BACKUPS개만 남기고, 용량이 부족하면 오래된 백업부터 지우고 다시 시도한다.
+ * 그래도 저장하지 못하면 false를 돌려주며, 호출 측은 교체를 중단해야 한다.
  */
 export function saveAccountSwitchBackup(previousUserId: string, payload: unknown): boolean {
   if (typeof localStorage === 'undefined') return false;
+  let serialized: string;
   try {
-    localStorage.setItem(
-      ACCOUNT_SWITCH_BACKUP_PREFIX + previousUserId,
-      JSON.stringify({ savedAt: Date.now(), payload }),
-    );
-    return true;
+    serialized = JSON.stringify({ savedAt: Date.now(), payload });
   } catch {
     return false;
   }
+
+  // 최신 순서 유지: 같은 계정의 이전 백업은 이번 것으로 대체
+  const index = readBackupIndex().filter((id) => id !== previousUserId);
+  for (;;) {
+    try {
+      localStorage.setItem(ACCOUNT_SWITCH_BACKUP_PREFIX + previousUserId, serialized);
+      break;
+    } catch {
+      const oldest = index.shift();
+      if (!oldest) return false;
+      removeBackup(oldest);
+    }
+  }
+  index.push(previousUserId);
+  while (index.length > MAX_ACCOUNT_SWITCH_BACKUPS) {
+    const oldest = index.shift();
+    if (oldest) removeBackup(oldest);
+  }
+  writeBackupIndex(index);
+  return true;
 }
 
 /** 설정 동기화 기준 시각을 사용자별로 분리한다. */

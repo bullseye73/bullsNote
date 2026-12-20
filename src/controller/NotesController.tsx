@@ -2957,10 +2957,17 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
 
       isApplyingSupabaseRemoteRef.current = true;
       // 렌더 전에 큐에 쌓인 로컬 편집이 있으면 그 최신 상태 기준으로 다시 병합해 덮어쓰기를 막는다
-      setNotes((prev) => (prev === baseNotes ? sortedNotes : mergeWith(prev, projectsRef.current).sortedNotes));
-      setProjects((prev) => (prev === baseProjects ? nextProjects : mergeWith(notesRef.current, prev).nextProjects));
-      NoteRepository.save(sortedNotes);
-      NoteRepository.saveProjects(nextProjects);
+      // 저장도 실제로 화면에 반영되는 최종 결과로 한다 (재병합 전 결과를 저장하면 그 사이 종료 시 편집 유실)
+      setNotes((prev) => {
+        const next = prev === baseNotes ? sortedNotes : mergeWith(prev, projectsRef.current).sortedNotes;
+        NoteRepository.save(next);
+        return next;
+      });
+      setProjects((prev) => {
+        const next = prev === baseProjects ? nextProjects : mergeWith(notesRef.current, prev).nextProjects;
+        NoteRepository.saveProjects(next);
+        return next;
+      });
 
       // 설정 동기화 (todoStatusLabels / customTodoStatuses)
       const localSettingsUpdatedAt = (() => {
