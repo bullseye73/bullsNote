@@ -37,11 +37,14 @@ export function mergeSnapshots(primary: NoteSnapshot[], secondary: NoteSnapshot[
   return out.slice(0, max);
 }
 
-/** 업로드할 스냅샷: 기준 시각(마지막으로 동기화된 updatedAt)이 없으면 전체, 있으면 그 이후 것만 */
+/**
+ * 업로드할 스냅샷: 기준 시각(마지막으로 동기화된 updatedAt)이 없으면 전체, 있으면 그 시각 이후 것만.
+ * 같은 밀리초에 만든 스냅샷이 빠지지 않도록 경계값(>=)도 포함한다 (서버가 중복은 무시).
+ */
 export function selectSnapshotsToPush(note: Note, baselineUpdatedAt: number | undefined): NoteSnapshot[] {
   const history = Array.isArray(note.history) ? note.history : [];
   if (typeof baselineUpdatedAt !== 'number') return history;
-  return history.filter((s) => s.savedAt > baselineUpdatedAt);
+  return history.filter((s) => s.savedAt >= baselineUpdatedAt);
 }
 
 /** 노트 본문 행에 넣을 데이터 (이력 제외) */

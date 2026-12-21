@@ -39,8 +39,9 @@ describe('NoteHistorySync', () => {
       expect(selectSnapshotsToPush(note, undefined).map((s) => s.savedAt)).toEqual([30, 20, 10]);
     });
 
-    it('기준 시각(마지막 동기화된 updatedAt) 이후 스냅샷만 올린다', () => {
-      expect(selectSnapshotsToPush(note, 20).map((s) => s.savedAt)).toEqual([30]);
+    it('기준 시각(마지막 동기화된 updatedAt) 이후 스냅샷만 올린다 (같은 시각 포함)', () => {
+      expect(selectSnapshotsToPush(note, 25).map((s) => s.savedAt)).toEqual([30]);
+      expect(selectSnapshotsToPush(note, 20).map((s) => s.savedAt)).toEqual([30, 20]);
     });
   });
 
