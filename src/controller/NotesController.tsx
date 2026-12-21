@@ -72,6 +72,8 @@ import { GoogleDriveConfig, GoogleDriveService, GoogleUserInfo } from '../model/
 import { GoogleCalendarService } from '../model/GoogleCalendarService';
 import { GoogleTasksService, applyTaskSyncResult, hasLocalTaskChanges } from '../model/GoogleTasksService';
 import { PrimarySyncEngine, SupabaseService, SupabaseUserInfo, resolvePrimarySyncEngine } from '../model/SupabaseService';
+import { advanceSyncCursor, createMinGapGate, loadSyncCursor, planPull, saveSyncCursor } from '../model/SyncCursor';
+import { applyRemoteHistory } from '../model/NoteHistorySync';
 export { resolvePrimarySyncEngine };
 export type { PrimarySyncEngine };
 import { hasAnyEncryptedNotes, hasLegacyEncryptedText, recoverEncryptedNotes } from '../model/LegacyDecryptor';
@@ -117,6 +119,12 @@ import {
 /** 로그인 없이 로컬 저장으로 시작했는지 (다음 실행에도 환영 화면을 건너뜀) */
 const LOCAL_MODE_STORAGE_KEY = 'bullsnote.localMode';
 const TODO_VIEW_MODE_STORAGE_KEY = 'bullsnote.todoViewMode';
+/** Supabase 주기 동기화 간격 (무료 플랜 egress 한도 보호를 위해 60초 → 5분) */
+const SUPABASE_AUTO_SYNC_INTERVAL_MS = 5 * 60_000;
+/** 포커스·탭 전환·온라인 복귀 등 이벤트 동기화의 최소 간격 */
+const SUPABASE_EVENT_SYNC_MIN_GAP_MS = 30_000;
+/** 이력 커서 겹침 구간 (서버 시각 기준이라 짧게: 동시 커밋 순서 차이만 보정) */
+const SUPABASE_HISTORY_CURSOR_OVERLAP_MS = 60_000;
 
 export type WorkspaceView = 'today' | 'todos' | 'notes';
 export type TodoViewMode = 'list' | 'board' | 'timeline';
@@ -2892,14 +2900,32 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       }
       const pendingDeletes = SupabaseService.getPendingDeletes(user.id);
 
-      const remote = await SupabaseService.pullAll(user.id);
+      // 2) 계정 전환 감지: 이 기기의 로컬 데이터가 다른 계정 것이면 새 계정으로 올리지 않고 원격 데이터로 교체
+      const previousUserId = SupabaseService.getLastSyncedUserId();
+      const accountSwitched = SupabaseService.isAccountSwitch(user.id, previousUserId);
+      // 계정 전환 때는 로컬이 이 계정의 기준 데이터가 아니므로 커서와 관계없이 전체 pull
+      const hasLocalData = notesRef.current.length > 0 && !accountSwitched;
+
+      // 3) 증분 pull: 커서 이후 변경분만 받아 egress(전송량)를 줄인다 (24시간마다 전체 pull로 보정)
+      const cursorScope = `supabase.${user.id}`;
+      const prevCursor = loadSyncCursor(cursorScope);
+      const pullStartedAt = Date.now();
+      const { since } = planPull(prevCursor, pullStartedAt, { hasLocalData });
+      const remote = await SupabaseService.pullAll(user.id, { since });
       // 삭제 대기 중인 항목은 원격에 살아 있어도 툼스톤으로 취급
       const remoteNotes = SupabaseService.maskPendingDeletedRows(remote.notes, pendingDeletes.notes);
       const remoteProjects = SupabaseService.maskPendingDeletedRows(remote.projects, pendingDeletes.projects);
 
-      // 2) 계정 전환 감지: 이 기기의 로컬 데이터가 다른 계정 것이면 새 계정으로 올리지 않고 원격 데이터로 교체
-      const previousUserId = SupabaseService.getLastSyncedUserId();
-      const accountSwitched = SupabaseService.isAccountSwitch(user.id, previousUserId);
+      // 4) 이력(스냅샷)은 별도 테이블에서 서버 시각(server_at) 커서로 증분 수신
+      //    서버가 시각을 매기므로 기기 시계 차이 보정용 전체 재동기화는 필요 없다
+      const historyCursorScope = `supabase-history.${user.id}`;
+      const prevHistoryCursor = loadSyncCursor(historyCursorScope);
+      const { since: historySince } = planPull(prevHistoryCursor, pullStartedAt, {
+        hasLocalData,
+        overlapMs: SUPABASE_HISTORY_CURSOR_OVERLAP_MS,
+        fullResyncIntervalMs: Number.POSITIVE_INFINITY,
+      });
+      const historyRows = await SupabaseService.pullNoteHistory(user.id, { since: historySince });
       // 로그아웃 후 게스트로 새로 만든 항목은 새 계정으로 가져간다
       const loggedOutAt = SupabaseService.getLoggedOutAt();
       if (accountSwitched && previousUserId) {
@@ -2940,13 +2966,15 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
             return n;
           });
         }
-        const noteMerge = SupabaseService.mergeNotesWithRemote(carriedNotes, remoteNotes);
-        const projMerge = SupabaseService.mergeProjectsWithRemote(carriedProjects, remoteProjects);
+        const noteMerge = SupabaseService.mergeNotesWithRemote(carriedNotes, remoteNotes, { partialSince: since });
+        const projMerge = SupabaseService.mergeProjectsWithRemote(carriedProjects, remoteProjects, {
+          partialSince: since,
+        });
         const ensured = ensureTodoProjectAndGroups(projMerge.projects, noteMerge.notes);
         return {
           noteMerge,
           projMerge,
-          sortedNotes: ensured.notes.sort(sortNotes),
+          sortedNotes: applyRemoteHistory(ensured.notes, historyRows).notes.sort(sortNotes),
           nextProjects: ensured.projects,
         };
       };
@@ -3003,7 +3031,9 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
 
       // 로컬에만 있거나 더 최신인 변경사항 업로드
       if (noteMerge.toPush.length > 0) {
-        await SupabaseService.upsertNotes(user.id, noteMerge.toPush);
+        await SupabaseService.upsertNotes(user.id, noteMerge.toPush, {
+          historyBaselines: lastPushedNotesMapRef.current,
+        });
       }
       if (noteMerge.removedSeedIds.length > 0) {
         await SupabaseService.softDeleteNotes(user.id, noteMerge.removedSeedIds);
@@ -3035,6 +3065,24 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
 
       SupabaseService.setLastSyncedUserId(user.id);
       SupabaseService.clearLoggedOutAt();
+      // pull·업로드가 모두 성공한 뒤에만 커서를 전진시킨다 (실패 시 다음 동기화에서 다시 받음)
+      saveSyncCursor(
+        cursorScope,
+        advanceSyncCursor(prevCursor, {
+          full: since === null,
+          updatedAts: [...remote.notes, ...remote.projects].map((r) => Number(r.updated_at)),
+          now: pullStartedAt,
+        }),
+      );
+      saveSyncCursor(
+        historyCursorScope,
+        advanceSyncCursor(prevHistoryCursor, {
+          full: historySince === null,
+          updatedAts: historyRows.map((r) => Number(r.server_at)),
+          now: pullStartedAt,
+        }),
+      );
+
       setLastSupabaseSyncedAt(Date.now());
     } catch (err) {
       const msg = SupabaseService.formatSupabaseError(err);
@@ -3116,7 +3164,9 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
 
       try {
         if (changedNotes.length > 0) {
-          await SupabaseService.upsertNotes(user.id, changedNotes);
+          await SupabaseService.upsertNotes(user.id, changedNotes, {
+            historyBaselines: lastPushedNotesMapRef.current,
+          });
           for (const n of changedNotes) {
             lastPushedNotesMapRef.current.set(n.id, n.updatedAt);
           }
@@ -3147,26 +3197,25 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     return () => clearTimeout(timer);
   }, [notes, projects, todoStatusLabels, customTodoStatuses, ready, isPopoutWindow, supabaseUser]);
 
-  // Supabase 자동 동기화: 창 포커스 / 탭 활성화 / 온라인 복귀 / 60초 주기
+  // Supabase 자동 동기화: 창 포커스 / 탭 활성화 / 온라인 복귀 / 5분 주기
+  // 포커스·탭 전환이 연달아 일어나도 최소 30초 간격으로만 동기화한다 (egress 절감)
   useEffect(() => {
     if (!ready || isPopoutWindow || !supabaseUser) return;
 
-    const onFocus = () => void syncSupabaseNowRef.current(true);
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        void syncSupabaseNowRef.current(true);
-      }
+    const gate = createMinGapGate(SUPABASE_EVENT_SYNC_MIN_GAP_MS);
+    const syncIfVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (!gate.tryPass()) return;
+      void syncSupabaseNowRef.current(true);
     };
-    const onOnline = () => void syncSupabaseNowRef.current(true);
+    const onFocus = syncIfVisible;
+    const onVisibility = syncIfVisible;
+    const onOnline = syncIfVisible;
 
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('online', onOnline);
-    const interval = setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        void syncSupabaseNowRef.current(true);
-      }
-    }, 60_000);
+    const interval = setInterval(syncIfVisible, SUPABASE_AUTO_SYNC_INTERVAL_MS);
 
     return () => {
       clearInterval(interval);
