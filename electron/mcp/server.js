@@ -96,13 +96,46 @@ async function writeFileAtomic(file, data) {
 }
 
 const LOCK_WAIT_MS = 10_000;
-/** 비정상 종료로 남은 잠금으로 보는 시간. 도구 하나의 실행 시간보다 충분히 길어야 한다 */
+/** 주인을 확인할 수 없는 잠금(다른 PC, 형식이 다른 파일)을 비정상 종료로 보는 시간 */
 const LOCK_STALE_MS = 60_000;
+/** 주인 pid 가 살아 있어도(재사용된 pid 일 수 있음) 버려진 것으로 보는 시간. 잠금을 잃은 쪽은 assertLockHeld 가 막는다 */
+const LOCK_ABANDONED_MS = 10 * 60_000;
+/** 이 프로세스가 잡고 있는 잠금 */
+let heldLock = null;
+
+/** 잠금의 주인이 이 PC 에서 살아 있는지. 알 수 없으면 null */
+function lockOwnerAlive(text) {
+  let owner;
+  try {
+    owner = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!owner || owner.host !== os.hostname() || !Number.isInteger(owner.pid) || owner.pid <= 0) return null;
+  try {
+    process.kill(owner.pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+async function isStaleLock(file) {
+  try {
+    const text = await fs.readFile(file, 'utf8');
+    const age = Date.now() - (await fs.stat(file)).mtimeMs;
+    const alive = lockOwnerAlive(text);
+    return alive === false || age > (alive ? LOCK_ABANDONED_MS : LOCK_STALE_MS);
+  } catch {
+    return false; // 그 사이 풀렸다
+  }
+}
 
 /** 저장 폴더의 잠금 파일을 잡고 fn 을 실행한다 */
 async function withVaultLock(root, fn) {
   const file = path.join(root, '.bullsnote-mcp.lock');
-  const token = `${process.pid}-${createNoteId()}`;
+  const id = createNoteId();
+  const token = JSON.stringify({ host: os.hostname(), pid: process.pid, id });
   const deadline = Date.now() + LOCK_WAIT_MS;
   for (;;) {
     try {
@@ -112,13 +145,11 @@ async function withVaultLock(root, fn) {
       if (err && err.code === 'ENOENT') return fn(); // 저장 폴더가 없으면 도구가 초기화 안내를 한다
       if (!err || err.code !== 'EEXIST') throw err;
     }
-    const st = await fs.stat(file).catch(() => null);
-    if (st && Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+    if (await isStaleLock(file)) {
       // 이름을 바꿔 한 프로세스만 치우게 하고, 그 사이 다른 프로세스가 새로 잡은 잠금이면 돌려놓는다
-      const taken = `${file}.${token}`;
+      const taken = `${file}.${id}`;
       if (await fs.rename(file, taken).then(() => true, () => false)) {
-        const old = await fs.stat(taken).catch(() => null);
-        if (old && Date.now() - old.mtimeMs <= LOCK_STALE_MS) await fs.link(taken, file).catch(() => {});
+        if (!(await isStaleLock(taken))) await fs.link(taken, file).catch(() => {});
         await fs.unlink(taken).catch(() => {});
       }
       continue;
@@ -126,10 +157,19 @@ async function withVaultLock(root, fn) {
     if (Date.now() > deadline) throw new Error('다른 AI 연결이 저장하는 중입니다. 잠시 뒤 다시 시도해주세요.');
     await new Promise((resolve) => setTimeout(resolve, 15 + Math.random() * 20));
   }
+  heldLock = { file, token };
   try {
     return await fn();
   } finally {
+    heldLock = null;
     if ((await fs.readFile(file, 'utf8').catch(() => null)) === token) await fs.unlink(file).catch(() => {});
+  }
+}
+
+/** 오래 멈췄다 깨어난 경우 등 잠금을 잃었으면 더 쓰지 않는다 */
+async function assertLockHeld() {
+  if (heldLock && (await fs.readFile(heldLock.file, 'utf8').catch(() => null)) !== heldLock.token) {
+    throw new Error('저장이 오래 걸려 중단했습니다. 다시 시도해주세요.');
   }
 }
 
@@ -314,21 +354,29 @@ const nextUpdatedAt = (meta, now) => Math.max(now, (Number(meta.updatedAt) || 0)
  * historyOf 를 주면 그 노트의 수정 전 내용을 기록에 남긴다. 기록을 남기지 못했으면 false
  */
 async function writeNotes(root, changes, now, historyOf) {
-  for (const { note } of changes) {
+  const assertUnchanged = async (note) => {
+    await assertLockHeld();
     if ((await fs.readFile(note.file, 'utf8').catch(() => null)) !== note.text) {
       throw new Error(`"${note.meta.title}" 이(가) 방금 다른 곳에서 바뀌어 저장하지 않았습니다. 다시 시도해주세요.`);
     }
-  }
+  };
+  for (const { note } of changes) await assertUnchanged(note);
   const historySaved = historyOf ? await saveHistory(root, historyOf, now) : true;
   const written = [];
   try {
     for (const { note, patch, body } of changes) {
-      const updatedAt = nextUpdatedAt(note.meta, now);
-      await writeFileAtomic(note.file, edit.patchNoteFile(note.text, { ...patch, updatedAt }, body));
-      written.push(note);
+      const text = edit.patchNoteFile(note.text, { ...patch, updatedAt: nextUpdatedAt(note.meta, now) }, body);
+      await assertUnchanged(note);
+      await writeFileAtomic(note.file, text);
+      written.push({ note, text });
     }
   } catch (err) {
-    for (const note of written) await writeFileAtomic(note.file, note.text).catch(() => {});
+    // 그 사이 앱 등이 다시 저장한 파일은 건드리지 않는다
+    for (const { note, text } of written) {
+      if ((await fs.readFile(note.file, 'utf8').catch(() => null)) === text) {
+        await writeFileAtomic(note.file, note.text).catch(() => {});
+      }
+    }
     throw err;
   }
   return historySaved;
@@ -348,6 +396,7 @@ async function saveHistory(root, note, now) {
   const next = { ...sidecar, histories: { ...histories, [note.meta.id]: [snapshot, ...prev].slice(0, MAX_HISTORY) } };
   const data = JSON.stringify(next, null, 2);
   if (data.length > MAX_SIDECAR_LEN) return false;
+  await assertLockHeld();
   await writeFileAtomic(sidecarPath(root), data);
   return true;
 }

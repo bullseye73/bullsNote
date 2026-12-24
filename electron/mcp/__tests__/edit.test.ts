@@ -471,4 +471,72 @@ describe('경계 사례 (교차 검토)', () => {
     await callTool('complete_todo', { id: 't1' });
     expect(Date.now() - t).toBeLessThan(1000);
   });
+
+  it('되돌릴 때 그 사이 다른 프로그램이 저장한 내용은 지우지 않는다', async () => {
+    await put(todo('p'));
+    await put(todo('c', 'todo', { parentId: 'p' }));
+    const rename = fs.rename;
+    fs.rename = (async (from: string, to: string) => {
+      if (to.endsWith('c.md')) {
+        await put(todo('p', 'todo', { title: '앱에서 고침' }));
+        throw new Error('디스크 오류');
+      }
+      return rename(from, to);
+    }) as typeof fs.rename;
+    try {
+      await expect(callTool('complete_todo', { id: 'p' })).rejects.toThrow('디스크 오류');
+    } finally {
+      fs.rename = rename;
+    }
+    expect((await get('p')).title).toBe('앱에서 고침');
+  });
+
+  it('첫 파일을 쓰는 동안 다음 파일이 바뀌면 덮어쓰지 않고 앞 파일을 되돌린다', async () => {
+    await put(todo('p'));
+    await put(todo('c', 'todo', { parentId: 'p' }));
+    const before = await raw('p');
+    const rename = fs.rename;
+    fs.rename = (async (from: string, to: string) => {
+      await rename(from, to);
+      if (to.endsWith('p.md')) await put(todo('c', 'todo', { parentId: 'p', title: '앱에서 고침' }));
+    }) as typeof fs.rename;
+    try {
+      await expect(callTool('complete_todo', { id: 'p' })).rejects.toThrow('다시 시도');
+    } finally {
+      fs.rename = rename;
+    }
+    expect((await get('c')).title).toBe('앱에서 고침');
+    expect(await raw('p')).toBe(before);
+  });
+
+  it('주인이 살아 있는 잠금은 60초가 지나도 빼앗지 않고, 죽었으면 바로 치운다', async () => {
+    await put(createEmptyNote({ id: 'n1', title: 'n' }), '처음');
+    const lock = path.join(root, '.bullsnote-mcp.lock');
+    const old = new Date(Date.now() - 61_000);
+    await fs.writeFile(lock, JSON.stringify({ host: os.hostname(), pid: process.pid, id: 'x' }));
+    await fs.utimes(lock, old, old);
+    const waiting = callTool('update_note', { id: 'n1', append: '추가' });
+    await new Promise((r) => setTimeout(r, 300));
+    expect((await get('n1')).body.trim()).toBe('처음');
+    await fs.writeFile(lock, JSON.stringify({ host: os.hostname(), pid: 2 ** 30, id: 'x' }));
+    await waiting;
+    expect((await get('n1')).body).toContain('추가');
+  });
+
+  it('쓰는 도중 잠금을 잃으면 저장하지 않는다', async () => {
+    await put(createEmptyNote({ id: 'n1', title: 'n' }), '처음');
+    const readdir = fs.readFile;
+    const lock = path.join(root, '.bullsnote-mcp.lock');
+    fs.readFile = (async (file: string, enc: string) => {
+      if (String(file).endsWith('n1.md')) await fs.writeFile(lock, 'other');
+      return readdir(file, enc as 'utf8');
+    }) as typeof fs.readFile;
+    try {
+      await expect(callTool('update_note', { id: 'n1', append: '추가' })).rejects.toThrow('다시 시도');
+    } finally {
+      fs.readFile = readdir;
+    }
+    expect((await get('n1')).body.trim()).toBe('처음');
+    expect((await sidecar()).histories.n1).toBeUndefined();
+  });
 });

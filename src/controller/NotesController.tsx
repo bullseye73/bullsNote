@@ -477,6 +477,8 @@ async function normalizeHistory(history: NoteSnapshot[] | undefined, headless: H
   );
 }
 
+const MAX_WINDOW_SYNCED = 500;
+
 export function NotesProvider({ children }: { children: React.ReactNode }) {
   const { isPopout: isPopoutWindow, noteId: popoutNoteId } = useMemo(
     () => parsePopoutParams(typeof window !== 'undefined' ? window.location.search : ''),
@@ -922,8 +924,8 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
   // 파일 기준 동기화 추적
   const lastSavedRef = useRef(new Map<string, string>());
   const lastWrittenRef = useRef(new Map<string, number>());
-  /** 다른 창에서 받은 노트별 최신 updatedAt */
-  const windowSyncedAtRef = useRef(new Map<string, number>());
+  /** 다른 창에서 받은 버전의 updatedAt (노트별 최근 MAX_WINDOW_SYNCED개) */
+  const windowSyncedAtRef = useRef(new Map<string, Set<number>>());
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isSavePendingRef = useRef(false);
   const flushSaveRef = useRef<(() => Promise<void>) | null>(null);
@@ -952,10 +954,10 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           if (!merged.changed || !merged.appliedNote) return prev;
           lastProcessedNoteRef.current.set(incoming.id, merged.appliedNote);
           lastWrittenRef.current.set(incoming.id, Date.now() + 5000);
-          windowSyncedAtRef.current.set(
-            incoming.id,
-            Math.max(windowSyncedAtRef.current.get(incoming.id) ?? -1, incoming.updatedAt),
-          );
+          const synced = windowSyncedAtRef.current.get(incoming.id) ?? new Set<number>();
+          synced.add(incoming.updatedAt);
+          if (synced.size > MAX_WINDOW_SYNCED) synced.delete(synced.values().next().value!);
+          windowSyncedAtRef.current.set(incoming.id, synced);
           return merged.notes;
         });
         setExternalChange((cur) => (cur?.noteId === incoming.id ? null : cur));
@@ -1238,10 +1240,17 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       if (knownText === undefined) return null;
       const diskText = await vault.read(note.id);
       if (diskText == null || diskText === knownText) return null;
-      const [base, disk, mine] = [knownText, diskText, mineText].map((t) => parseNoteFile(note.id, t));
+      const base = parseNoteFile(note.id, knownText);
+      const disk = parseNoteFile(note.id, diskText);
+      const mine = parseNoteFile(note.id, mineText);
       if (!base || !disk || !mine) return null;
       // 다른 BullsNote 창이 저장한 버전은 창 간 동기화로 이미 메모리에 반영돼 있다
-      if (disk.updatedAt <= (windowSyncedAtRef.current.get(note.id) ?? -1)) return null;
+      if (windowSyncedAtRef.current.get(note.id)?.has(disk.updatedAt)) return null;
+
+      // mine 은 앱이 다시 쓴 Markdown 이므로 표기 차이(- 와 * 목록 등)를 본문 변경으로 보지 않도록 같은 변환을 거친다
+      const rewrite = async (md: string) => headless.toMarkdown(JSON.stringify(await headless.toBlocks(md)));
+      base.body = await rewrite(base.body);
+      disk.body = await rewrite(disk.body);
 
       const { merged, conflict } = mergeNoteVersions(base, disk, mine);
       const { body, id: _id, tags: _tags, createdAt: _createdAt, systemGroupType: _group, ...fields } = merged;
@@ -1477,6 +1486,8 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           const withUrls = await swapAssetsToDataUrls(parsed.body, (name) => vault.readAsset(name));
           const blocks = await headless.toBlocks(withUrls);
           const content = JSON.stringify(blocks);
+          // 파일을 읽는 사이 입력이 시작됐으면 저장할 때 합친다 (mergeUnseenExternalEdit)
+          if (isSavePendingRef.current) return;
           // 본문이 그대로면(할일 완료·일정 변경 등) 메모리의 블록을 유지해 Markdown 변환으로 잃는 서식·블록 id 를 지킨다
           const savedText = lastSavedRef.current.get(f.id);
           const saved = savedText === undefined ? null : parseNoteFile(f.id, savedText);
@@ -1525,7 +1536,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           if (selectedIdRef.current === f.id) {
             const currentInMem = notesRef.current.find((n) => n.id === f.id);
             if (currentInMem && parsed.updatedAt <= currentInMem.updatedAt) {
-              lastSavedRef.current.set(f.id, text);
+              // lastSavedRef 는 그대로 두어, 다음 저장 때 mergeUnseenExternalEdit 가 이 외부 버전을 합치게 한다
               lastWrittenRef.current.set(f.id, f.mtimeMs);
               continue;
             }
