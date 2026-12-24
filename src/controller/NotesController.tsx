@@ -465,6 +465,17 @@ function withHistory(note: Note, force = false): Note {
   return { ...note, history: [snap, ...note.history].slice(0, MAX_HISTORY) };
 }
 
+/** MCP 서버가 Markdown 으로 남긴 스냅샷을 앱의 블록 JSON 형식으로 변환 (비교·복원이 앱 스냅샷과 똑같이 동작하도록) */
+async function normalizeHistory(history: NoteSnapshot[] | undefined, headless: Headless): Promise<NoteSnapshot[]> {
+  return Promise.all(
+    (history ?? []).map(async (h) =>
+      typeof h.content !== 'string' || !h.content || isBlocksJson(h.content)
+        ? h
+        : { ...h, content: JSON.stringify(await headless.toBlocks(h.content)) },
+    ),
+  );
+}
+
 export function NotesProvider({ children }: { children: React.ReactNode }) {
   const { isPopout: isPopoutWindow, noteId: popoutNoteId } = useMemo(
     () => parsePopoutParams(typeof window !== 'undefined' ? window.location.search : ''),
@@ -1161,7 +1172,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
                 todoMeta: parsed.todoMeta,
                 systemGroupType: parsed.systemGroupType,
                 syncedAt: GoogleDriveService.getNoteSyncedAt(parsed.id) ?? undefined,
-                history: histories[parsed.id] ?? [],
+                history: await normalizeHistory(histories[parsed.id], headless),
                 createdAt: parsed.createdAt,
                 updatedAt: parsed.updatedAt,
               });
@@ -1335,6 +1346,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     syncAppBadge(totalUnreadCount);
   }, [totalUnreadCount, isPopoutWindow]);
 
+  const syncReminderRef = useRef<((note: Note, prevCalendarEventId?: string | null) => void) | null>(null);
   const pollExternal = useCallback(async () => {
     const vault = getVault();
     if (!vault) return;
@@ -1409,18 +1421,24 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           const withUrls = await swapAssetsToDataUrls(parsed.body, (name) => vault.readAsset(name));
           const blocks = await headless.toBlocks(withUrls);
           const content = JSON.stringify(blocks);
-          const apply = () =>
+          // 본문이 그대로면(할일 완료·일정 변경 등) 메모리의 블록을 유지해 Markdown 변환으로 잃는 서식·블록 id 를 지킨다
+          const savedText = lastSavedRef.current.get(f.id);
+          const saved = savedText === undefined ? null : parseNoteFile(f.id, savedText);
+          const bodyChanged = !saved || saved.body.trim() !== parsed.body.trim();
+          const textChanged = bodyChanged || saved?.title !== parsed.title;
+          const apply = () => {
+            const before = notesRef.current.find((n) => n.id === f.id);
             setNotes((prev) =>
               prev.map((n) =>
                 n.id === f.id
                   ? {
-                      ...n,
+                      ...(textChanged ? withHistory(n, true) : n),
                       title: parsed.title,
                       projectId: parsed.projectId,
                       color: parsed.color || 'blue',
                       reminder: parsed.reminder || null,
-                      content,
-                      tags: extractHashtags(parsed.title, content),
+                      content: bodyChanged ? content : n.content,
+                      tags: extractHashtags(parsed.title, bodyChanged ? content : n.content),
                       pinned: parsed.pinned,
                       favorite: parsed.favorite,
                       parentId: parsed.parentId,
@@ -1433,6 +1451,21 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
                   : n,
               ),
             );
+            // 이미 Google 캘린더에 올라간 알림이면 바뀐 시각·상태를 캘린더 일정에도 반영
+            const eventId = before?.reminder?.calendarEventId;
+            if (
+              before &&
+              eventId &&
+              (parsed.reminder?.targetAt !== before.reminder?.targetAt ||
+                parsed.title !== before.title ||
+                parsed.todoMeta?.status !== before.todoMeta?.status)
+            ) {
+              syncReminderRef.current?.(
+                { ...before, title: parsed.title, reminder: parsed.reminder || null, todoMeta: parsed.todoMeta ?? before.todoMeta },
+                eventId,
+              );
+            }
+          };
           if (selectedIdRef.current === f.id) {
             const currentInMem = notesRef.current.find((n) => n.id === f.id);
             if (currentInMem && parsed.updatedAt <= currentInMem.updatedAt) {
@@ -1940,6 +1973,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     },
     [queueNoteSync],
   );
+  syncReminderRef.current = syncNoteReminderWithCalendar;
 
   const remove = useCallback(
     (id: string) => {
