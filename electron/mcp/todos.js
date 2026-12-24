@@ -50,10 +50,13 @@ function serializeNoteFile(note, body) {
     `updatedAt: ${esc(note.updatedAt)}`,
     '---',
     '',
-    String(body || '').replace(/\s+$/, ''),
+    String(body || '').trimEnd(),
     '',
   ].join('\n');
 }
+
+/** 앞쪽 빈 줄과 뒤쪽 공백만 제거 (첫 줄의 들여쓰기는 코드 블록일 수 있어 유지) */
+const trimBody = (text) => text.replace(/^(?:[ \t]*\r?\n)+/, '').trimEnd();
 
 /** .md 텍스트 -> { meta, body } (frontmatter 가 없으면 null) */
 function parseNoteMeta(text) {
@@ -72,7 +75,7 @@ function parseNoteMeta(text) {
     }
     meta[line.slice(0, idx).trim()] = value;
   }
-  return { meta, body: m[2].trim() };
+  return { meta, body: trimBody(m[2]) };
 }
 
 // ---------------------------------------------------------------------------
@@ -224,6 +227,7 @@ module.exports = {
   effectiveStatus,
   serializeNoteFile,
   parseNoteMeta,
+  trimBody,
   resolveDueDate,
   buildTodoNote,
   todayBoard,

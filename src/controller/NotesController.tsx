@@ -60,6 +60,7 @@ import { NoteRepository, dedupeSeedTodos, seedNotes } from '../model/NoteReposit
 import { mergeRemoteWindowNote, parsePopoutParams, removeRemoteWindowNote } from '../model/NoteWindowSync';
 import { extractHashtags, extractHashtagsFromText, isBlocksJson, noteBodyText, parseBlocks } from '../model/HashtagService';
 import {
+  mergeNoteVersions,
   parseNoteFile,
   serializeNoteFile,
   sidecarHistories,
@@ -921,6 +922,8 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
   // 파일 기준 동기화 추적
   const lastSavedRef = useRef(new Map<string, string>());
   const lastWrittenRef = useRef(new Map<string, number>());
+  /** 다른 창에서 받은 노트별 최신 updatedAt */
+  const windowSyncedAtRef = useRef(new Map<string, number>());
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isSavePendingRef = useRef(false);
   const flushSaveRef = useRef<(() => Promise<void>) | null>(null);
@@ -949,6 +952,10 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           if (!merged.changed || !merged.appliedNote) return prev;
           lastProcessedNoteRef.current.set(incoming.id, merged.appliedNote);
           lastWrittenRef.current.set(incoming.id, Date.now() + 5000);
+          windowSyncedAtRef.current.set(
+            incoming.id,
+            Math.max(windowSyncedAtRef.current.get(incoming.id) ?? -1, incoming.updatedAt),
+          );
           return merged.notes;
         });
         setExternalChange((cur) => (cur?.noteId === incoming.id ? null : cur));
@@ -1222,6 +1229,52 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     if (!vaultMode || !ready) return;
     isSavePendingRef.current = true;
 
+    /**
+     * 저장 직전에, 이 창이 아직 모르는 외부 수정(MCP 등)이 디스크에 있으면 합친다. 없으면 null.
+     * 같은 글을 양쪽에서 바꿨으면 입력 중이던 내용을 남기고, 외부 버전은 노트 기록에 넣는다.
+     */
+    const mergeUnseenExternalEdit = async (vault: VaultApi, headless: Headless, note: Note, mineText: string) => {
+      const knownText = lastSavedRef.current.get(note.id);
+      if (knownText === undefined) return null;
+      const diskText = await vault.read(note.id);
+      if (diskText == null || diskText === knownText) return null;
+      const [base, disk, mine] = [knownText, diskText, mineText].map((t) => parseNoteFile(note.id, t));
+      if (!base || !disk || !mine) return null;
+      // 다른 BullsNote 창이 저장한 버전은 창 간 동기화로 이미 메모리에 반영돼 있다
+      if (disk.updatedAt <= (windowSyncedAtRef.current.get(note.id) ?? -1)) return null;
+
+      const { merged, conflict } = mergeNoteVersions(base, disk, mine);
+      const { body, id: _id, tags: _tags, createdAt: _createdAt, systemGroupType: _group, ...fields } = merged;
+      const toContent = async (md: string) =>
+        JSON.stringify(await headless.toBlocks(await swapAssetsToDataUrls(md, (name) => vault.readAsset(name))));
+      const mergedContent = body === mine.body ? null : await toContent(body);
+      const diskSnapshot: NoteSnapshot = {
+        title: disk.title,
+        content: stripInlineDataImagesForHistory(await toContent(disk.body)),
+        tags: disk.tags,
+        savedAt: Date.now(),
+      };
+      setNotes((prev) =>
+        prev.map((n) => {
+          if (n.id !== note.id) return n;
+          // 합치는 사이에 더 입력한 내용이 있으면 그 입력을 남긴다
+          const typedMore = mergedContent !== null && n.content !== note.content;
+          const content = mergedContent === null || typedMore ? n.content : mergedContent;
+          const title = n.title === note.title ? fields.title : n.title;
+          return {
+            ...n,
+            ...fields,
+            title,
+            content,
+            tags: extractHashtags(title, content),
+            history: conflict || typedMore ? [diskSnapshot, ...n.history].slice(0, MAX_HISTORY) : n.history,
+            updatedAt: Math.max(n.updatedAt, fields.updatedAt),
+          };
+        }),
+      );
+      return serializeNoteFile({ ...note, ...fields }, body);
+    };
+
     const doSave = async () => {
       const vault = getVault()!;
       try {
@@ -1238,8 +1291,10 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           );
           const text = serializeNoteFile(n, body);
           if (lastSavedRef.current.get(n.id) !== text) {
-            const written = await vault.write(n.id, text);
-            lastSavedRef.current.set(n.id, text);
+            const mergedText = await mergeUnseenExternalEdit(vault, headless, n, text);
+            const savedText = mergedText ?? text;
+            const written = await vault.write(n.id, savedText);
+            lastSavedRef.current.set(n.id, savedText);
             if (typeof written === 'number') {
               lastWrittenRef.current.set(n.id, written);
             } else {
@@ -1380,6 +1435,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           const sidecar = (await vault.readSidecar()) as Record<string, unknown>;
           const histories = sidecarHistories(sidecar);
           const rawExtProjects = sidecarProjects(sidecar);
+          const history = await normalizeHistory(histories[parsed.id], headless);
           const { projects: extProjects } = ensureTodoProjectAndGroups(rawExtProjects, []);
           setProjects(extProjects);
           setNotes((prev) => {
@@ -1402,7 +1458,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
                 todoMeta: parsed.todoMeta,
                 systemGroupType: parsed.systemGroupType,
                 syncedAt: GoogleDriveService.getNoteSyncedAt(parsed.id) ?? undefined,
-                history: histories[parsed.id] ?? [],
+                history,
                 createdAt: parsed.createdAt,
                 updatedAt: parsed.updatedAt,
               },

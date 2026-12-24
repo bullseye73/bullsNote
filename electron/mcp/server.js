@@ -85,13 +85,51 @@ async function readSidecar(root) {
 }
 
 async function writeFileAtomic(file, data) {
-  const tmp = `${file}.${process.pid}.${Date.now().toString(36)}.tmp`;
+  const tmp = `${file}.${process.pid}.${createNoteId()}.tmp`;
   try {
     await fs.writeFile(tmp, data, 'utf8');
     await fs.rename(tmp, file);
   } catch (err) {
     await fs.unlink(tmp).catch(() => {});
     throw err;
+  }
+}
+
+const LOCK_WAIT_MS = 10_000;
+/** 비정상 종료로 남은 잠금으로 보는 시간. 도구 하나의 실행 시간보다 충분히 길어야 한다 */
+const LOCK_STALE_MS = 60_000;
+
+/** 저장 폴더의 잠금 파일을 잡고 fn 을 실행한다 */
+async function withVaultLock(root, fn) {
+  const file = path.join(root, '.bullsnote-mcp.lock');
+  const token = `${process.pid}-${createNoteId()}`;
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      await fs.writeFile(file, token, { flag: 'wx' });
+      break;
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return fn(); // 저장 폴더가 없으면 도구가 초기화 안내를 한다
+      if (!err || err.code !== 'EEXIST') throw err;
+    }
+    const st = await fs.stat(file).catch(() => null);
+    if (st && Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+      // 이름을 바꿔 한 프로세스만 치우게 하고, 그 사이 다른 프로세스가 새로 잡은 잠금이면 돌려놓는다
+      const taken = `${file}.${token}`;
+      if (await fs.rename(file, taken).then(() => true, () => false)) {
+        const old = await fs.stat(taken).catch(() => null);
+        if (old && Date.now() - old.mtimeMs <= LOCK_STALE_MS) await fs.link(taken, file).catch(() => {});
+        await fs.unlink(taken).catch(() => {});
+      }
+      continue;
+    }
+    if (Date.now() > deadline) throw new Error('다른 AI 연결이 저장하는 중입니다. 잠시 뒤 다시 시도해주세요.');
+    await new Promise((resolve) => setTimeout(resolve, 15 + Math.random() * 20));
+  }
+  try {
+    return await fn();
+  } finally {
+    if ((await fs.readFile(file, 'utf8').catch(() => null)) === token) await fs.unlink(file).catch(() => {});
   }
 }
 
@@ -271,17 +309,29 @@ function cleanTitle(raw) {
 /** 앱과 기기 간 동기화가 새 버전으로 인식하도록 이전 값보다 항상 크게 */
 const nextUpdatedAt = (meta, now) => Math.max(now, (Number(meta.updatedAt) || 0) + 1);
 
-/** 여러 노트를 저장한다. 읽은 뒤 다른 곳에서 바뀐 파일이 하나라도 있으면 아무것도 쓰지 않는다 */
-async function writeNotes(changes, now) {
+/**
+ * 여러 노트를 저장한다. 읽은 뒤 다른 곳에서 바뀐 파일이 하나라도 있으면 아무것도 쓰지 않고, 중간에 실패하면 되돌린다.
+ * historyOf 를 주면 그 노트의 수정 전 내용을 기록에 남긴다. 기록을 남기지 못했으면 false
+ */
+async function writeNotes(root, changes, now, historyOf) {
   for (const { note } of changes) {
     if ((await fs.readFile(note.file, 'utf8').catch(() => null)) !== note.text) {
       throw new Error(`"${note.meta.title}" 이(가) 방금 다른 곳에서 바뀌어 저장하지 않았습니다. 다시 시도해주세요.`);
     }
   }
-  for (const { note, patch, body } of changes) {
-    const updatedAt = nextUpdatedAt(note.meta, now);
-    await writeFileAtomic(note.file, edit.patchNoteFile(note.text, { ...patch, updatedAt }, body));
+  const historySaved = historyOf ? await saveHistory(root, historyOf, now) : true;
+  const written = [];
+  try {
+    for (const { note, patch, body } of changes) {
+      const updatedAt = nextUpdatedAt(note.meta, now);
+      await writeFileAtomic(note.file, edit.patchNoteFile(note.text, { ...patch, updatedAt }, body));
+      written.push(note);
+    }
+  } catch (err) {
+    for (const note of written) await writeFileAtomic(note.file, note.text).catch(() => {});
+    throw err;
   }
+  return historySaved;
 }
 
 /** 수정 전 제목·본문을 앱의 노트 기록(히스토리)에 남긴다. 남기지 못하면 false */
@@ -367,9 +417,8 @@ async function updateNote(args) {
   if (title === note.meta.title && body === note.body) return '이미 같은 내용이라 바꾸지 않았습니다.';
 
   const now = Date.now();
-  const historySaved = await saveHistory(root, note, now);
   const tags = [...existingTags(`${title}\n${body}`)].sort();
-  await writeNotes([{ note, patch: { title, tags }, body: body === note.body ? undefined : body }], now);
+  const historySaved = await writeNotes(root, [{ note, patch: { title, tags }, body: body === note.body ? undefined : body }], now, note);
 
   const lost = [...new Set(note.body.match(/assets\/[A-Za-z0-9_-]+\.[A-Za-z0-9]+/g) || [])].filter((a) => !body.includes(a));
   return [
@@ -425,16 +474,12 @@ async function updateTodo(args) {
   if (keys.includes('dueDate') || keys.includes('time')) {
     Object.assign(own.patch, edit.patchSchedule({ ...todo.meta, ...own.patch }, args, status, now));
   }
-  let historySaved = true;
   if (keys.includes('memo')) {
     const body = edit.replaceMemo(todo.body, String(args.memo));
     if (body.length > MAX_CONTENT_LEN) throw new Error('memo 가 너무 깁니다 (최대 1MB).');
-    if (body !== todo.body) {
-      own.body = body;
-      historySaved = await saveHistory(root, todo, now);
-    }
+    if (body !== todo.body) own.body = body;
   }
-  await writeNotes(changes, now);
+  const historySaved = await writeNotes(root, changes, now, own.body === undefined ? undefined : todo);
   return ['할일을 수정했습니다.', ...todoLines({ ...todo.meta, ...own.patch }, status), ...(historySaved ? [] : [HISTORY_SKIPPED]), APPLY_NOTICE].join('\n');
 }
 
@@ -454,7 +499,7 @@ async function completeTodo(args) {
   if (todo.meta.todoMeta && todo.meta.todoMeta.status === 'done') return `이미 완료된 할일입니다: ${todo.meta.title}`;
   const now = Date.now();
   const changes = await statusChanges(root, todo, 'done', now);
-  await writeNotes(changes, now);
+  await writeNotes(root, changes, now);
   const children = changes.filter((c) => c.patch.todoMeta).length - 1;
   const sources = changes.filter((c) => c.body !== undefined).map((c) => c.note.meta.title);
   return [
@@ -635,7 +680,15 @@ const TOOLS = [
   },
 ];
 
+const WRITE_TOOLS = new Set(['save_note', 'add_todo', 'update_note', 'update_todo', 'complete_todo']);
+
+/** AI 클라이언트마다 서버 프로세스가 따로 뜨므로, 쓰는 도구는 읽기부터 저장까지 저장 폴더 단위로 한 번에 하나만 실행한다 */
 async function callTool(name, args) {
+  if (!WRITE_TOOLS.has(name)) return runTool(name, args);
+  return withVaultLock(await resolveVault(), () => runTool(name, args));
+}
+
+async function runTool(name, args) {
   if (name === 'save_note') return saveNote(args || {});
   if (name === 'list_projects') return listProjects();
   if (name === 'add_todo') return addTodo(args || {});

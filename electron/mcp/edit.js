@@ -14,12 +14,15 @@ const {
   resolveDueDate,
   parseTime,
   effectiveStatus,
+  trimBody,
 } = require('./todos');
 
 const STATUSES = ['todo', 'doing', 'done', 'drop'];
 const STATUS_COLOR = { todo: 'blue', doing: 'yellow', done: 'mint', drop: 'gray' };
 const STATUS_LABEL = { todo: '대기', doing: '진행 중', done: '완료', drop: '중단' };
 const MEMO_HEADING_RE = /^#{1,6}[ \t]+📝 세부 내용 및 작업 메모[ \t]*$/m;
+/** 이보다 긴 줄은 할일 제목과 같을 수 없으므로 비교하지 않는다 (정규식 시간이 길어지는 것도 막는다) */
+const MAX_CHECK_LINE = 2000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const pad = (n) => String(n).padStart(2, '0');
@@ -48,7 +51,7 @@ function patchNoteFile(text, patch, body) {
     return `${key}: ${JSON.stringify(value)}`;
   });
   for (const [key, value] of rest) lines.push(`${key}: ${JSON.stringify(value)}`);
-  const nextBody = body === undefined ? m[2] : `\n${body.replace(/\s+$/, '')}\n`;
+  const nextBody = body === undefined ? m[2] : `\n${body.trimEnd()}\n`;
   return `---\n${lines.join('\n')}\n---\n${nextBody}`;
 }
 
@@ -56,8 +59,8 @@ function patchNoteFile(text, patch, body) {
 function editBody(body, { content, append, oldText, newText }) {
   const norm = (v) => v.replace(/\r\n/g, '\n');
   if (typeof content === 'string') {
-    const next = norm(content).trim();
-    if (!next) throw new Error('content 는 비어 있을 수 없습니다.');
+    const next = trimBody(norm(content));
+    if (!next.trim()) throw new Error('content 는 비어 있을 수 없습니다.');
     return next;
   }
   if (typeof append === 'string') {
@@ -78,7 +81,8 @@ function editBody(body, { content, append, oldText, newText }) {
 function replaceMemo(body, memo) {
   const clean = memo.replace(/\r\n/g, '\n').trim();
   const m = MEMO_HEADING_RE.exec(body);
-  return m ? `${body.slice(0, m.index + m[0].length)}\n\n${clean}` : clean;
+  const fromNote = m && /#note-[A-Za-z0-9_-]+/.test(body.slice(0, m.index));
+  return fromNote ? `${body.slice(0, m.index + m[0].length)}\n\n${clean}` : clean;
 }
 
 // ---------------------------------------------------------------------------
@@ -209,7 +213,7 @@ function matchKey(text) {
 
 /** 원본 노트 본문에서 titles 와 같은 체크리스트 줄의 체크·완료/중단 표시를 바꾼다. 바뀐 게 없으면 null */
 function syncSourceChecklist(body, titles, status, now) {
-  const wanted = new Set(titles.map(matchKey).filter(Boolean));
+  const wanted = new Set(titles.filter((t) => t.length <= MAX_CHECK_LINE).map(matchKey).filter(Boolean));
   const stamp = formatDateTime(now);
   let changed = false;
   let fence = null;
@@ -223,6 +227,7 @@ function syncSourceChecklist(body, titles, status, now) {
       fence = f[1];
       return line;
     }
+    if (line.length > MAX_CHECK_LINE) return line;
     const m = /^(\s*(?:(?:[-*+]|\d+[.)])\s+)?)\[\s*[xX]?\s*\]\s+(.+?)\s*$/.exec(line);
     if (!m || !wanted.has(matchKey(m[2]))) return line;
     const text = stripSuffix(unstrike(m[2]));

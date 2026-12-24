@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 // @ts-expect-error — 의존성 없는 CommonJS 모듈 (MCP 서버 전용)
 import server from '../server.js';
 // @ts-expect-error — 의존성 없는 CommonJS 모듈 (MCP 서버 전용)
@@ -356,5 +357,118 @@ describe('유효 상태 판정', () => {
     const notes = [todo('p'), todo('c', 'done', { parentId: 'p', todoMeta: { status: 'done', dueDate: '2026-11-12' } })];
     expect(getEffectiveTodoStatus(notes[1], notes)).toBe('done');
     expect(todos.todayBoard(notes, '2026-11-12').tasks).toEqual([]);
+  });
+});
+
+describe('경계 사례 (교차 검토)', () => {
+  const raw = (id: string) => fs.readFile(path.join(root, `${id}.md`), 'utf8');
+
+  /** 실제 서버 프로세스에 요청을 한꺼번에 보내고 응답을 모은다 */
+  const runServer = (calls: Array<{ name: string; arguments: unknown }>) =>
+    new Promise<Array<{ isError: boolean; text: string }>>((resolve, reject) => {
+      const child = spawn(process.execPath, [path.resolve('electron/mcp/server.js')], {
+        env: { ...process.env, BULLSNOTE_VAULT: root },
+      });
+      let out = '';
+      child.stdout.on('data', (d) => (out += d));
+      child.on('error', reject);
+      child.on('close', () =>
+        resolve(
+          out.trim().split('\n').map((l) => {
+            const { result } = JSON.parse(l);
+            return { isError: result.isError, text: result.content[0].text };
+          }),
+        ),
+      );
+      child.stdin.end(calls.map((params, id) => JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params })).join('\n') + '\n');
+    });
+
+  it('서버 프로세스 둘이 같은 노트와 다른 노트를 동시에 고쳐도 내용과 기록이 남는다', async () => {
+    for (const id of ['same', 'a', 'b']) await put(createEmptyNote({ id, title: id, projectId: 'p1' }), '처음');
+    const calls = (who: string) =>
+      Array.from({ length: 10 }, (_, i) => [
+        { name: 'update_note', arguments: { id: 'same', append: `<${who}${i}>` } },
+        { name: 'update_note', arguments: { id: who, append: `<${i}>` } },
+      ]).flat();
+    const results = (await Promise.all([runServer(calls('a')), runServer(calls('b'))])).flat();
+    expect(results.filter((r) => r.isError)).toEqual([]);
+    const body = (await get('same')).body;
+    for (const who of ['a', 'b']) for (let i = 0; i < 10; i++) expect(body).toContain(`<${who}${i}>`);
+    const { histories } = await sidecar();
+    expect([histories.same.length, histories.a.length, histories.b.length]).toEqual([20, 10, 10]);
+    expect((await fs.readdir(root)).filter((n) => n.includes('.lock') || n.endsWith('.tmp'))).toEqual([]);
+  }, 20_000);
+
+  it('비정상 종료로 남은 오래된 잠금은 치우고 진행한다', async () => {
+    await put(createEmptyNote({ id: 'n1', title: 'n', projectId: 'p1' }), '처음');
+    const lock = path.join(root, '.bullsnote-mcp.lock');
+    await fs.writeFile(lock, 'dead');
+    await fs.utimes(lock, new Date(0), new Date(0));
+    await callTool('update_note', { id: 'n1', append: '추가' });
+    expect((await get('n1')).body).toContain('추가');
+    await expect(fs.access(lock)).rejects.toThrow();
+  });
+
+  it('여러 파일 중 하나라도 저장하지 못하면 앞서 쓴 파일을 되돌린다', async () => {
+    await put(todo('p'));
+    await put(todo('c', 'todo', { parentId: 'p' }));
+    const before = await raw('p');
+    const rename = fs.rename;
+    fs.rename = (async (from: string, to: string) => {
+      if (to.endsWith('c.md')) throw new Error('디스크 오류');
+      return rename(from, to);
+    }) as typeof fs.rename;
+    try {
+      await expect(callTool('complete_todo', { id: 'p' })).rejects.toThrow('디스크 오류');
+    } finally {
+      fs.rename = rename;
+    }
+    expect(await raw('p')).toBe(before);
+  });
+
+  it('CRLF 파일과 모르는 항목, 특수한 제목도 깨지지 않는다', async () => {
+    const text = serializeNoteFile(createEmptyNote({ id: 'n1', title: 'x', pinned: true }), '하나\n\n---\n\n둘').replace('\n---\n\n하나', '\nclipUrl: "https://e.com"\n---\n\n하나');
+    await fs.writeFile(path.join(root, 'n1.md'), text.replace(/\n/g, '\r\n'));
+    await callTool('update_note', { id: 'n1', title: '회의: "A\\B" ---\n끝', oldText: '---\n\n둘', newText: '---\n\n셋' });
+    const n = await get('n1');
+    expect(n).toMatchObject({ title: '회의: "A\\B" --- 끝', pinned: true });
+    expect(n.body.trim()).toBe('하나\n\n---\n\n셋');
+    expect(await raw('n1')).toContain('clipUrl: "https://e.com"');
+  });
+
+  it('사이드카가 깨져 있으면 아무것도 바꾸지 않는다', async () => {
+    await put(createEmptyNote({ id: 'n1', title: 'x' }), '본문');
+    const before = await raw('n1');
+    await fs.writeFile(path.join(root, '.bullsnote.json'), '{ broken');
+    await expect(callTool('update_note', { id: 'n1', append: 'a' })).rejects.toThrow();
+    expect(await raw('n1')).toBe(before);
+    expect(await fs.readFile(path.join(root, '.bullsnote.json'), 'utf8')).toBe('{ broken');
+  });
+
+  it('들여쓴 코드로 시작하는 본문의 들여쓰기를 지킨다', async () => {
+    await put(createEmptyNote({ id: 'n1', title: 'x' }), '    code();');
+    await callTool('update_note', { id: 'n1', append: '끝' });
+    expect((await get('n1')).body).toBe('\n    code();\n\n끝');
+  });
+
+  it('직접 만든 할일은 메모에 머리말과 같은 제목이 있어도 전체를 바꾼다', async () => {
+    await put(todo('t1'), '앞\n\n### 📝 세부 내용 및 작업 메모\n\n옛');
+    await callTool('update_todo', { id: 't1', memo: '새 메모' });
+    expect((await get('t1')).body.trim()).toBe('새 메모');
+  });
+
+  it('부모가 서로를 가리키는 할일도 끝난다', async () => {
+    await put(todo('a', 'todo', { parentId: 'b' }));
+    await put(todo('b', 'todo', { parentId: 'a' }));
+    await callTool('complete_todo', { id: 'a' });
+    expect((await get('b')).todoMeta?.status).toBe('done');
+  });
+
+  it('아주 긴 줄이 있어도 완료 처리가 느려지지 않는다', async () => {
+    await put(createEmptyNote({ id: 'src', title: 's' }), `* [ ] a${' '.repeat(100_000)}b\n${'['.repeat(100_000)}`);
+    await put(todo('t1', 'todo', { todoMeta: { status: 'todo', sourceNoteId: 'src' } }));
+    const t = Date.now();
+    await callTool('complete_todo', { id: 't1' });
+    expect(Date.now() - t).toBeLessThan(1000);
   });
 });
