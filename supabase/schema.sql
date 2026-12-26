@@ -74,3 +74,72 @@ create policy "bullsnote_settings_owner_all"
   to authenticated
   using (auth.uid() = user_id)
   with check (auth.uid() = user_id);
+
+-- 8. 노트 이력(스냅샷) 테이블: 노트 본문 행에서 분리해 동기화 전송량(egress)을 줄인다
+--    스냅샷 1개 = 1행, 저장 후 변경하지 않는다(insert-only).
+--    server_at은 서버가 매기는 시각(ms)이라 기기 시계와 무관하게 증분 조회 커서로 쓴다.
+create table if not exists public.bullsnote_note_history (
+  user_id uuid not null references auth.users(id) on delete cascade,
+  note_id text not null,
+  saved_at bigint not null,
+  snapshot jsonb not null,
+  server_at bigint not null default (floor(extract(epoch from clock_timestamp()) * 1000))::bigint,
+  primary key (user_id, note_id, saved_at)
+);
+
+create index if not exists idx_bullsnote_note_history_user_server
+  on public.bullsnote_note_history (user_id, server_at);
+
+grant select, insert, update, delete on table public.bullsnote_note_history to authenticated;
+alter table public.bullsnote_note_history enable row level security;
+
+drop policy if exists "bullsnote_note_history_owner_all" on public.bullsnote_note_history;
+create policy "bullsnote_note_history_owner_all"
+  on public.bullsnote_note_history
+  for all
+  to authenticated
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
+-- 노트당 최신 30개(앱의 MAX_HISTORY)만 유지
+create or replace function public.bullsnote_prune_note_history()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+begin
+  delete from public.bullsnote_note_history h
+  where h.user_id = new.user_id
+    and h.note_id = new.note_id
+    and h.saved_at < (
+      select k.saved_at from public.bullsnote_note_history k
+      where k.user_id = new.user_id and k.note_id = new.note_id
+      order by k.saved_at desc
+      offset 29 limit 1
+    );
+  return null;
+end;
+$$;
+
+drop trigger if exists trg_bullsnote_prune_note_history on public.bullsnote_note_history;
+create trigger trg_bullsnote_prune_note_history
+  after insert on public.bullsnote_note_history
+  for each row execute function public.bullsnote_prune_note_history();
+
+-- 노트가 삭제(툼스톤)되면 그 노트의 이력도 정리
+create or replace function public.bullsnote_cleanup_note_history()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+begin
+  delete from public.bullsnote_note_history h
+  where h.user_id = new.user_id and h.note_id = new.id;
+  return null;
+end;
+$$;
+
+drop trigger if exists trg_bullsnote_cleanup_note_history on public.bullsnote_notes;
+create trigger trg_bullsnote_cleanup_note_history
+  after insert or update of deleted on public.bullsnote_notes
+  for each row when (new.deleted) execute function public.bullsnote_cleanup_note_history();

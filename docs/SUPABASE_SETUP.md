@@ -18,6 +18,7 @@ BullsNote는 **Google Drive 직접 동기화** 외에도, **Supabase**를 통해
 
 1. Supabase 대시보드 좌측 메뉴에서 **SQL Editor**로 이동합니다.
 2. **New query**를 열고 저장소의 [`supabase/schema.sql`](../supabase/schema.sql) 내용을 그대로 붙여넣은 뒤 **Run**을 클릭합니다.
+   - 기존에 노트 이력이 노트 안에 저장되어 있던 프로젝트라면, 이어서 [`supabase/migrate_note_history.sql`](../supabase/migrate_note_history.sql)을 한 번 실행해 이력을 `bullsnote_note_history` 테이블로 옮깁니다.
 3. 다음 3개 테이블과 RLS 정책, 인덱스가 생성되었는지 확인합니다:
    - `bullsnote_projects`
    - `bullsnote_notes`

@@ -2,6 +2,14 @@
 import { createClient, SupabaseClient, User } from '@supabase/supabase-js';
 import { Note, Project } from './Note';
 import { dedupeSeedTodos } from './NoteRepository';
+import {
+  NoteHistoryUpsertRow,
+  RemoteNoteHistoryRow,
+  mergeSnapshots,
+  selectSnapshotsToPush,
+  snapshotToRow,
+  stripHistoryForCloud,
+} from './NoteHistorySync';
 import { CustomTodoStatus, TodoStatusLabels } from './TodoService';
 
 export const SUPABASE_CONFIG_STORAGE_KEY = 'bullsnote.supabase.config.v1';
@@ -455,35 +463,61 @@ function pickRemoteRow<T extends { updated_at: number; deleted: boolean }>(prev:
   return next.deleted ? next : prev;
 }
 
-export function mergeNotesWithRemote(
-  localNotes: Note[],
-  remoteRows: RemoteNoteRow[],
-): { notes: Note[]; toPush: Note[]; removedSeedIds: string[] } {
-  const remoteMap = new Map<string, RemoteNoteRow>();
+export interface MergeWithRemoteOptions {
+  /**
+   * 증분 pull(updated_at > partialSince)로 받은 원격 행만 주어진 경우.
+   * 원격 응답에 없는 로컬 항목은 "원격에 없음"이 아니라 "변경 없음"으로 보고 유지하며,
+   * partialSince 이후 로컬에서 수정된 항목만 업로드 대상으로 삼는다.
+   */
+  partialSince?: number | null;
+}
+
+interface SyncableRecord {
+  id: string;
+  updatedAt: number;
+}
+
+interface RemoteRecordRow<T> {
+  id: string;
+  data: T;
+  updated_at: number;
+  deleted: boolean;
+}
+
+/** 노트·프로젝트 공통 LWW(Last-Write-Wins) 병합 */
+function mergeRecordsWithRemote<T extends SyncableRecord>(
+  localItems: T[],
+  remoteRows: RemoteRecordRow<T>[],
+  options: MergeWithRemoteOptions = {},
+): { items: T[]; toPush: T[] } {
+  const partialSince = typeof options.partialSince === 'number' ? options.partialSince : null;
+
+  const remoteMap = new Map<string, RemoteRecordRow<T>>();
   for (const row of remoteRows) {
     if (row && typeof row.id === 'string') {
       remoteMap.set(row.id, pickRemoteRow(remoteMap.get(row.id), row));
     }
   }
 
-  const localMap = new Map<string, Note>();
-  for (const note of localNotes) {
-    localMap.set(note.id, note);
-  }
+  const localIds = new Set<string>();
+  for (const item of localItems) localIds.add(item.id);
 
-  const merged: Note[] = [];
-  const toPush: Note[] = [];
+  const merged: T[] = [];
+  const toPush: T[] = [];
 
-  for (const local of localNotes) {
+  for (const local of localItems) {
     const remote = remoteMap.get(local.id);
+    const localUpdatedAt = Number(local.updatedAt || 0);
+
     if (!remote) {
       merged.push(local);
-      toPush.push(local);
+      if (partialSince === null || localUpdatedAt > partialSince) {
+        toPush.push(local);
+      }
       continue;
     }
 
     const remoteUpdatedAt = Number(remote.updated_at || remote.data?.updatedAt || 0);
-    const localUpdatedAt = Number(local.updatedAt || 0);
 
     if (remote.deleted) {
       if (remoteUpdatedAt > localUpdatedAt) {
@@ -497,11 +531,7 @@ export function mergeNotesWithRemote(
     }
 
     if (remoteUpdatedAt > localUpdatedAt && remote.data && typeof remote.data === 'object') {
-      merged.push({
-        ...remote.data,
-        id: remote.id,
-        updatedAt: remoteUpdatedAt,
-      });
+      merged.push({ ...remote.data, id: remote.id, updatedAt: remoteUpdatedAt });
     } else if (localUpdatedAt > remoteUpdatedAt) {
       merged.push(local);
       toPush.push(local);
@@ -511,18 +541,31 @@ export function mergeNotesWithRemote(
   }
 
   for (const remote of remoteMap.values()) {
-    if (localMap.has(remote.id) || remote.deleted) continue;
+    if (localIds.has(remote.id) || remote.deleted) continue;
     if (remote.data && typeof remote.data === 'object') {
       const remoteUpdatedAt = Number(remote.updated_at || remote.data.updatedAt || Date.now());
-      merged.push({
-        ...remote.data,
-        id: remote.id,
-        updatedAt: remoteUpdatedAt,
-      });
+      merged.push({ ...remote.data, id: remote.id, updatedAt: remoteUpdatedAt });
     }
   }
 
-  const deduped = dedupeSeedTodos(merged);
+  return { items: merged, toPush };
+}
+
+export function mergeNotesWithRemote(
+  localNotes: Note[],
+  remoteRows: RemoteNoteRow[],
+  options: MergeWithRemoteOptions = {},
+): { notes: Note[]; toPush: Note[]; removedSeedIds: string[] } {
+  const { items, toPush } = mergeRecordsWithRemote(localNotes, remoteRows, options);
+  // 이력은 별도 테이블로 동기화하므로, 원격 노트가 이겨도 로컬 이력을 유지한다
+  // (구버전 앱이 data 안에 올린 이력이 있으면 함께 합친다)
+  const localById = new Map(localNotes.map((n) => [n.id, n]));
+  const withHistory = items.map((n) => {
+    const local = localById.get(n.id);
+    if (!local || local === n) return n;
+    return { ...n, history: mergeSnapshots(local.history || [], n.history || []) };
+  });
+  const deduped = dedupeSeedTodos(withHistory);
   const removedSet = new Set(deduped.removedIds);
 
   return {
@@ -535,69 +578,10 @@ export function mergeNotesWithRemote(
 export function mergeProjectsWithRemote(
   localProjects: Project[],
   remoteRows: RemoteProjectRow[],
+  options: MergeWithRemoteOptions = {},
 ): { projects: Project[]; toPush: Project[] } {
-  const remoteMap = new Map<string, RemoteProjectRow>();
-  for (const row of remoteRows) {
-    if (row && typeof row.id === 'string') {
-      remoteMap.set(row.id, pickRemoteRow(remoteMap.get(row.id), row));
-    }
-  }
-
-  const localMap = new Map<string, Project>();
-  for (const proj of localProjects) {
-    localMap.set(proj.id, proj);
-  }
-
-  const merged: Project[] = [];
-  const toPush: Project[] = [];
-
-  for (const local of localProjects) {
-    const remote = remoteMap.get(local.id);
-    if (!remote) {
-      merged.push(local);
-      toPush.push(local);
-      continue;
-    }
-
-    const remoteUpdatedAt = Number(remote.updated_at || remote.data?.updatedAt || 0);
-    const localUpdatedAt = Number(local.updatedAt || 0);
-
-    if (remote.deleted) {
-      if (remoteUpdatedAt > localUpdatedAt) {
-        continue;
-      }
-      merged.push(local);
-      toPush.push(local);
-      continue;
-    }
-
-    if (remoteUpdatedAt > localUpdatedAt && remote.data && typeof remote.data === 'object') {
-      merged.push({
-        ...remote.data,
-        id: remote.id,
-        updatedAt: remoteUpdatedAt,
-      });
-    } else if (localUpdatedAt > remoteUpdatedAt) {
-      merged.push(local);
-      toPush.push(local);
-    } else {
-      merged.push(local);
-    }
-  }
-
-  for (const remote of remoteMap.values()) {
-    if (localMap.has(remote.id) || remote.deleted) continue;
-    if (remote.data && typeof remote.data === 'object') {
-      const remoteUpdatedAt = Number(remote.updated_at || remote.data.updatedAt || Date.now());
-      merged.push({
-        ...remote.data,
-        id: remote.id,
-        updatedAt: remoteUpdatedAt,
-      });
-    }
-  }
-
-  return { projects: merged, toPush };
+  const { items, toPush } = mergeRecordsWithRemote(localProjects, remoteRows, options);
+  return { projects: items, toPush };
 }
 
 /** PostgREST 기본 max-rows(1000)보다 작게 잡아 한 페이지가 잘리지 않도록 한다. */
@@ -607,7 +591,7 @@ type PageResult<T> = { data: T[] | null; error: unknown };
 
 /**
  * range()로 페이지를 끝까지 읽는다. 마지막 페이지가 pageSize보다 작으면 종료.
- * 정렬 키(id)를 고정해야 페이지 사이에 행이 겹치거나 빠지지 않는다.
+ * 정렬 키를 고정해야 페이지 사이에 행이 겹치거나 빠지지 않는다.
  */
 export async function fetchAllPages<T>(
   fetchPage: (from: number, to: number) => PromiseLike<PageResult<T>>,
@@ -627,7 +611,14 @@ export async function fetchAllPages<T>(
   return all;
 }
 
-export async function pullAll(userId: string): Promise<{
+/**
+ * 원격 데이터 조회. since가 주어지면 updated_at > since 인 노트·프로젝트만 받는다(증분).
+ * 설정은 사용자당 1행이라 항상 받는다.
+ */
+export async function pullAll(
+  userId: string,
+  options: { since?: number | null } = {},
+): Promise<{
   notes: RemoteNoteRow[];
   projects: RemoteProjectRow[];
   settings: RemoteSettingsRow | null;
@@ -637,23 +628,20 @@ export async function pullAll(userId: string): Promise<{
     throw new Error('Supabase가 설정되지 않았습니다.');
   }
 
+  const since = typeof options.since === 'number' ? options.since : null;
+  const selectRows = <Row>(table: 'bullsnote_notes' | 'bullsnote_projects') =>
+    fetchAllPages<Row>((from, to) => {
+      let query = client.from(table).select('id, user_id, data, updated_at, deleted').eq('user_id', userId);
+      if (since !== null) query = query.gt('updated_at', since);
+      return query
+        .order('updated_at', { ascending: true })
+        .order('id', { ascending: true })
+        .range(from, to) as unknown as PromiseLike<PageResult<Row>>;
+    });
+
   const [notes, projects, settingsRes] = await Promise.all([
-    fetchAllPages<RemoteNoteRow>((from, to) =>
-      client
-        .from('bullsnote_notes')
-        .select('id, user_id, data, updated_at, deleted')
-        .eq('user_id', userId)
-        .order('id', { ascending: true })
-        .range(from, to) as unknown as PromiseLike<PageResult<RemoteNoteRow>>,
-    ),
-    fetchAllPages<RemoteProjectRow>((from, to) =>
-      client
-        .from('bullsnote_projects')
-        .select('id, user_id, data, updated_at, deleted')
-        .eq('user_id', userId)
-        .order('id', { ascending: true })
-        .range(from, to) as unknown as PromiseLike<PageResult<RemoteProjectRow>>,
-    ),
+    selectRows<RemoteNoteRow>('bullsnote_notes'),
+    selectRows<RemoteProjectRow>('bullsnote_projects'),
     client
       .from('bullsnote_settings')
       .select('user_id, data, updated_at, deleted')
@@ -922,7 +910,15 @@ function dedupeById<T extends { id: string }>(items: T[]): T[] {
   return Array.from(map.values());
 }
 
-export async function upsertNotes(userId: string, notes: Note[]): Promise<void> {
+export interface UpsertNotesOptions {
+  /**
+   * 노트별 마지막으로 동기화된 updatedAt. 이 시각 이후 스냅샷만 이력 테이블에 올린다.
+   * 노트가 맵에 없으면 그 노트의 이력 전체를 올린다 (이미 있는 행은 중복 무시).
+   */
+  historyBaselines?: Map<string, number>;
+}
+
+export async function upsertNotes(userId: string, notes: Note[], options: UpsertNotesOptions = {}): Promise<void> {
   if (notes.length === 0) return;
   const client = getSupabaseClient();
   if (!client) return;
@@ -932,13 +928,73 @@ export async function upsertNotes(userId: string, notes: Note[]): Promise<void> 
     const chunk = uniqueNotes.slice(i, i + UPSERT_CHUNK_SIZE).map((n) => ({
       user_id: userId,
       id: n.id,
-      data: n,
+      // 이력은 bullsnote_note_history로 분리 저장 (노트 행 전송량 절감)
+      data: stripHistoryForCloud(n),
       updated_at: n.updatedAt || Date.now(),
       deleted: false,
     }));
     const { error } = await client.from('bullsnote_notes').upsert(chunk, { onConflict: 'user_id,id' });
     if (error) throw new Error(formatSupabaseError(error));
   }
+
+  const historyRows = uniqueNotes.flatMap((n) =>
+    selectSnapshotsToPush(n, options.historyBaselines?.get(n.id)).map((snap) => snapshotToRow(userId, n.id, snap)),
+  );
+  await upsertNoteHistoryRows(historyRows);
+}
+
+/** 테이블이 아직 없을 때의 오류인지 (PostgREST 스키마 캐시 미존재 / Postgres undefined_table) */
+function isMissingTableError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return code === 'PGRST205' || code === '42P01';
+}
+
+/** 이력 스냅샷 업로드 (insert-only: 이미 있는 (user_id, note_id, saved_at) 행은 무시) */
+async function upsertNoteHistoryRows(rows: NoteHistoryUpsertRow[]): Promise<void> {
+  if (rows.length === 0) return;
+  const client = getSupabaseClient();
+  if (!client) return;
+
+  for (let i = 0; i < rows.length; i += UPSERT_CHUNK_SIZE) {
+    const { error } = await client
+      .from('bullsnote_note_history')
+      .upsert(rows.slice(i, i + UPSERT_CHUNK_SIZE), { onConflict: 'user_id,note_id,saved_at', ignoreDuplicates: true });
+    // 이력 테이블 마이그레이션 전이면 이력 업로드만 건너뛴다 (노트 동기화는 계속)
+    if (error && isMissingTableError(error)) return;
+    if (error) throw new Error(formatSupabaseError(error));
+  }
+}
+
+/**
+ * 이력 스냅샷 조회. since(서버 시각 server_at 기준)가 주어지면 그 이후 추가된 행만 받는다.
+ * 삭제된 노트의 이력은 서버 트리거가 지우고, 노트당 최신 30개만 유지된다.
+ */
+export async function pullNoteHistory(
+  userId: string,
+  options: { since?: number | null } = {},
+): Promise<RemoteNoteHistoryRow[]> {
+  const client = getSupabaseClient();
+  if (!client) {
+    throw new Error('Supabase가 설정되지 않았습니다.');
+  }
+  const since = typeof options.since === 'number' ? options.since : null;
+  let tableMissing = false;
+  const rows = await fetchAllPages<RemoteNoteHistoryRow>(async (from, to) => {
+    let query = client.from('bullsnote_note_history').select('note_id, saved_at, snapshot, server_at').eq('user_id', userId);
+    if (since !== null) query = query.gt('server_at', since);
+    const res = (await query
+      .order('server_at', { ascending: true })
+      .order('note_id', { ascending: true })
+      .order('saved_at', { ascending: true })
+      .range(from, to)) as unknown as PageResult<RemoteNoteHistoryRow>;
+    // 이력 테이블 마이그레이션 전이면 빈 결과로 끝낸다 (노트 동기화는 계속)
+    if (res.error && isMissingTableError(res.error)) {
+      tableMissing = true;
+      return { data: [], error: null };
+    }
+    return res;
+  });
+  return tableMissing ? [] : rows;
 }
 
 export async function softDeleteNotes(userId: string, ids: string[]): Promise<void> {
@@ -1032,6 +1088,7 @@ export const SupabaseService = {
   mergeNotesWithRemote,
   mergeProjectsWithRemote,
   pullAll,
+  pullNoteHistory,
   upsertNotes,
   softDeleteNotes,
   upsertProjects,
