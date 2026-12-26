@@ -625,10 +625,41 @@ function toSupabaseError(error: unknown): Error {
 /** 서버 시각 컬럼(server_updated_at)이 아직 없을 때(마이그레이션 전)의 오류인지 */
 export function isMissingServerCursorColumnError(err: unknown): boolean {
   const raw = (err as { cause?: unknown } | null)?.cause ?? err;
-  const code = (raw as { code?: unknown } | null)?.code;
-  if (code === '42703') return true; // Postgres undefined_column
   const message = String((raw as { message?: unknown } | null)?.message ?? '');
+  // 42703(undefined_column)이라도 다른 컬럼 문제는 폴백하지 않는다
   return message.includes('server_updated_at');
+}
+
+/** 서버 시각 컬럼이 없다고 확인된 뒤, 다시 확인하기 전까지 기기 시각 커서를 바로 쓰는 시간 */
+export const SERVER_CURSOR_RECHECK_MS = 60 * 60_000;
+const SERVER_CURSOR_UNAVAILABLE_KEY = 'bullsnote.supabase.serverCursorUnavailableUntil.v1';
+
+export function isServerCursorKnownUnavailable(now = Date.now()): boolean {
+  try {
+    if (typeof localStorage === 'undefined') return false;
+    const until = Number(localStorage.getItem(SERVER_CURSOR_UNAVAILABLE_KEY) || '0');
+    return Number.isFinite(until) && until > now;
+  } catch {
+    return false;
+  }
+}
+
+function markServerCursorUnavailable(now = Date.now()): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(SERVER_CURSOR_UNAVAILABLE_KEY, String(now + SERVER_CURSOR_RECHECK_MS));
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function clearServerCursorUnavailable(): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.removeItem(SERVER_CURSOR_UNAVAILABLE_KEY);
+  } catch {
+    /* ignore */
+  }
 }
 
 export type PullCursorColumn = 'server_updated_at' | 'updated_at';
@@ -717,17 +748,21 @@ export async function pullAll(
     .eq('user_id', userId)
     .maybeSingle();
 
-  let cursorColumn: PullCursorColumn = preferred;
+  // 컬럼이 없다고 최근에 확인됐으면(마이그레이션 전) 실패할 요청을 다시 보내지 않고 바로 기기 시각 커서로 간다
+  let cursorColumn: PullCursorColumn =
+    preferred === 'server_updated_at' && isServerCursorKnownUnavailable() ? 'updated_at' : preferred;
   let notes: RemoteNoteRow[];
   let projects: RemoteProjectRow[];
-  if (preferred === 'server_updated_at') {
+  if (cursorColumn === 'server_updated_at') {
     try {
       [notes, projects] = await Promise.all([
         selectByServer<RemoteNoteRow>('bullsnote_notes'),
         selectByServer<RemoteProjectRow>('bullsnote_projects'),
       ]);
+      clearServerCursorUnavailable();
     } catch (err) {
       if (!isMissingServerCursorColumnError(err)) throw err;
+      markServerCursorUnavailable();
       cursorColumn = 'updated_at';
       [notes, projects] = await Promise.all([
         selectByUpdatedAt<RemoteNoteRow>('bullsnote_notes'),
@@ -1191,6 +1226,7 @@ export const SupabaseService = {
   fetchAllPages,
   fetchAllByServerCursor,
   isMissingServerCursorColumnError,
+  isServerCursorKnownUnavailable,
   getPendingDeletes,
   addPendingDeletes,
   removePendingDeletes,

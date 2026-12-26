@@ -3021,31 +3021,37 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       const serverCursorScope = `supabase-srv.${user.id}`;
       const legacyCursorScope = `supabase.${user.id}`;
       const pullStartedAt = Date.now();
-      const prevServerCursor = loadSyncCursor(serverCursorScope);
-      const serverPlan = planPull(prevServerCursor, pullStartedAt, {
-        hasLocalData,
-        overlapMs: SERVER_CURSOR_OVERLAP_MS,
-        fullResyncIntervalMs: SERVER_CURSOR_FULL_RESYNC_INTERVAL_MS,
-      });
+      const planFor = (column: 'server_updated_at' | 'updated_at') => {
+        const scope = column === 'server_updated_at' ? serverCursorScope : legacyCursorScope;
+        const prev = loadSyncCursor(scope);
+        const plan =
+          column === 'server_updated_at'
+            ? planPull(prev, pullStartedAt, {
+                hasLocalData,
+                overlapMs: SERVER_CURSOR_OVERLAP_MS,
+                fullResyncIntervalMs: SERVER_CURSOR_FULL_RESYNC_INTERVAL_MS,
+              })
+            : planPull(prev, pullStartedAt, { hasLocalData });
+        return { scope, prev, ...plan };
+      };
+      // 컬럼이 없다고 최근 확인됐으면 처음부터 기기 시각 커서로 계획한다 (중복 요청 방지)
+      let plan = planFor(SupabaseService.isServerCursorKnownUnavailable() ? 'updated_at' : 'server_updated_at');
       let remote = await SupabaseService.pullAll(user.id, {
-        since: serverPlan.since,
-        cursorColumn: 'server_updated_at',
+        since: plan.since,
+        cursorColumn: plan.scope === serverCursorScope ? 'server_updated_at' : 'updated_at',
       });
-      let cursorScope = serverCursorScope;
-      let prevCursor = prevServerCursor;
-      let since = serverPlan.since;
-      let localSince = serverPlan.localSince;
-      if (remote.cursorColumn === 'updated_at') {
-        // 서버 시각 컬럼이 없어 기기 시각 기준으로 받았으므로, 기기 시각 커서로 다시 계획해 받는다
-        cursorScope = legacyCursorScope;
-        prevCursor = loadSyncCursor(legacyCursorScope);
-        const legacyPlan = planPull(prevCursor, pullStartedAt, { hasLocalData });
-        since = legacyPlan.since;
-        localSince = legacyPlan.localSince;
-        if (since !== serverPlan.since) {
-          remote = await SupabaseService.pullAll(user.id, { since, cursorColumn: 'updated_at' });
+      if (remote.cursorColumn === 'updated_at' && plan.scope === serverCursorScope) {
+        // 방금 컬럼이 없다는 걸 알았다: 서버 커서 계획으로 받은 결과를 버리고 기기 시각 커서로 다시 받는다
+        const legacyPlan = planFor('updated_at');
+        if (legacyPlan.since !== plan.since) {
+          remote = await SupabaseService.pullAll(user.id, { since: legacyPlan.since, cursorColumn: 'updated_at' });
         }
+        plan = legacyPlan;
       }
+      const cursorScope = plan.scope;
+      const prevCursor = plan.prev;
+      const since = plan.since;
+      const localSince = plan.localSince;
       // 삭제 대기 중인 항목은 원격에 살아 있어도 툼스톤으로 취급
       const remoteNotes = SupabaseService.maskPendingDeletedRows(remote.notes, pendingDeletes.notes);
       const remoteProjects = SupabaseService.maskPendingDeletedRows(remote.projects, pendingDeletes.projects);

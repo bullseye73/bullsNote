@@ -385,6 +385,34 @@ describe('SupabaseService', () => {
       expect(opsOf(calls.bullsnote_notes, 'gt')).toContainEqual(['updated_at', 5]);
     });
 
+    it('컬럼이 없다고 확인되면 한동안은 서버 커서 요청을 다시 보내지 않는다', async () => {
+      const rows = [{ id: 'n1', data: {}, updated_at: 10, deleted: false }];
+      setupClient({ bullsnote_notes: rows });
+      missingServerColumn = true;
+      await pullAll('u1');
+      const calls2 = setupClient({ bullsnote_notes: rows });
+      const res = await pullAll('u1');
+      expect(res.cursorColumn).toBe('updated_at');
+      const selects = (calls2.bullsnote_notes ?? []).filter((c) => c.op === 'select').map((c) => String(c.args[0]));
+      expect(selects.some((sel) => sel.includes('server_updated_at'))).toBe(false);
+    });
+
+    it('42703이라도 다른 컬럼 문제면 폴백하지 않고 던진다', async () => {
+      setupClient();
+      const base = mockFrom.getMockImplementation()!;
+      mockFrom.mockImplementation((table: string) => {
+        const q = base(table) as Record<string, unknown>;
+        if (table === 'bullsnote_notes') {
+          q.then = (resolve: (v: unknown) => unknown) =>
+            Promise.resolve({ data: null, error: { code: '42703', message: 'column bullsnote_notes.deleted does not exist' } }).then(
+              resolve,
+            );
+        }
+        return q;
+      });
+      await expect(pullAll('u1')).rejects.toThrow();
+    });
+
     it('컬럼 누락이 아닌 오류는 전환하지 않고 그대로 던진다', async () => {
       setupClient();
       const base = mockFrom.getMockImplementation()!;

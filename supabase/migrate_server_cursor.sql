@@ -87,7 +87,7 @@ commit;
 -- drop index if exists public.idx_bullsnote_projects_user_server;
 -- alter table public.bullsnote_notes drop column if exists server_updated_at;
 -- alter table public.bullsnote_projects drop column if exists server_updated_at;
--- grant update on table public.bullsnote_note_history to authenticated;
+-- grant update on table public.bullsnote_note_history to authenticated;  -- 마이그레이션 전(PR 10) 권한으로 복원. 새 schema.sql은 처음부터 UPDATE를 주지 않음
 -- notify pgrst, 'reload schema';
 -- commit;
 -- (컬럼을 지우면 새 앱은 기기 시각 커서로 자동 전환됩니다)
