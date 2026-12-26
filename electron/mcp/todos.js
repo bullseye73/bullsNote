@@ -50,10 +50,13 @@ function serializeNoteFile(note, body) {
     `updatedAt: ${esc(note.updatedAt)}`,
     '---',
     '',
-    String(body || '').replace(/\s+$/, ''),
+    String(body || '').trimEnd(),
     '',
   ].join('\n');
 }
+
+/** 앞쪽 빈 줄과 뒤쪽 공백만 제거 (첫 줄의 들여쓰기는 코드 블록일 수 있어 유지) */
+const trimBody = (text) => text.replace(/^(?:[ \t]*\r?\n)+/, '').trimEnd();
 
 /** .md 텍스트 -> { meta, body } (frontmatter 가 없으면 null) */
 function parseNoteMeta(text) {
@@ -72,7 +75,7 @@ function parseNoteMeta(text) {
     }
     meta[line.slice(0, idx).trim()] = value;
   }
-  return { meta, body: m[2].trim() };
+  return { meta, body: trimBody(m[2]) };
 }
 
 // ---------------------------------------------------------------------------
@@ -141,19 +144,24 @@ function buildTodoNote({ title, dueDate, time, memo }, now, id) {
 // 오늘 할 일 (getTodayBoard 와 같은 기준)
 // ---------------------------------------------------------------------------
 
-/** 부모를 따라 올라가 처음 만나는 시스템 그룹의 상태, 없으면 todoMeta.status */
+/** 할일의 유효 상태 (TodoService.getEffectiveTodoStatus 와 동일: 자신의 상태 우선, 없으면 상위에서 찾는다) */
 function effectiveStatus(note, byId) {
+  const seen = new Set();
   let cur = note;
-  for (let i = 0; cur && i < 50; i++) {
+  while (cur && !seen.has(cur.id)) {
+    seen.add(cur.id);
+    if (cur.systemGroupType) return cur.systemGroupType;
+    if (GROUP_ID_TO_STATUS[cur.id]) return GROUP_ID_TO_STATUS[cur.id];
+    if (cur.todoMeta && cur.todoMeta.status) return cur.todoMeta.status;
     if (cur.parentId && GROUP_ID_TO_STATUS[cur.parentId]) return GROUP_ID_TO_STATUS[cur.parentId];
     cur = cur.parentId ? byId.get(cur.parentId) : null;
   }
-  return (note.todoMeta && note.todoMeta.status) || 'todo';
+  return 'todo';
 }
 
 /**
  * notes: { id, title, projectId, parentId, reminder, todoMeta }[]
- * -> { tasks: {title,status,dueDate,overdue}[], completed: {title,time}[], schedule: {time,title}[] }
+ * -> { tasks: {id,title,status,dueDate,overdue}[], completed: {title,time}[], schedule: {time,title}[] }
  */
 function todayBoard(notes, todayIso) {
   const byId = new Map(notes.map((n) => [n.id, n]));
@@ -173,6 +181,7 @@ function todayBoard(notes, todayIso) {
 
   const tasks = todoNotes
     .map((n) => ({
+      id: n.id,
       title: n.title || '제목 없음',
       status: effectiveStatus(n, byId),
       dueDate: (n.todoMeta && n.todoMeta.dueDate) || null,
@@ -196,7 +205,7 @@ function formatTodayBoard(board, todayIso) {
   if (board.tasks.length === 0) lines.push('- 없음');
   for (const t of board.tasks) {
     const when = t.overdue ? `지연, ${t.dueDate} 마감` : t.dueDate === todayIso ? '오늘 마감' : t.dueDate ? `${t.dueDate} 마감` : '마감일 없음';
-    lines.push(`- ${t.title} (${label[t.status]}, ${when})`);
+    lines.push(`- ${t.title} (${label[t.status]}, ${when}) [id: ${t.id}]`);
   }
   if (board.completed.length > 0) {
     lines.push('', `오늘 완료 (${board.completed.length}개)`);
@@ -210,9 +219,15 @@ function formatTodayBoard(board, todayIso) {
 
 module.exports = {
   TODO_PROJECT_ID,
+  STATUS_TO_GROUP_ID,
+  GROUP_ID_TO_STATUS,
   toIsoDate,
+  parseIsoDate,
+  parseTime,
+  effectiveStatus,
   serializeNoteFile,
   parseNoteMeta,
+  trimBody,
   resolveDueDate,
   buildTodoNote,
   todayBoard,

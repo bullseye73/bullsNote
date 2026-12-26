@@ -60,6 +60,7 @@ import { NoteRepository, dedupeSeedTodos, seedNotes } from '../model/NoteReposit
 import { mergeRemoteWindowNote, parsePopoutParams, removeRemoteWindowNote } from '../model/NoteWindowSync';
 import { extractHashtags, extractHashtagsFromText, isBlocksJson, noteBodyText, parseBlocks } from '../model/HashtagService';
 import {
+  mergeNoteVersions,
   parseNoteFile,
   serializeNoteFile,
   sidecarHistories,
@@ -472,6 +473,19 @@ function withHistory(note: Note, force = false): Note {
   };
   return { ...note, history: [snap, ...note.history].slice(0, MAX_HISTORY) };
 }
+
+/** MCP 서버가 Markdown 으로 남긴 스냅샷을 앱의 블록 JSON 형식으로 변환 (비교·복원이 앱 스냅샷과 똑같이 동작하도록) */
+async function normalizeHistory(history: NoteSnapshot[] | undefined, headless: Headless): Promise<NoteSnapshot[]> {
+  return Promise.all(
+    (history ?? []).map(async (h) =>
+      typeof h.content !== 'string' || !h.content || isBlocksJson(h.content)
+        ? h
+        : { ...h, content: JSON.stringify(await headless.toBlocks(h.content)) },
+    ),
+  );
+}
+
+const MAX_WINDOW_SYNCED = 500;
 
 export function NotesProvider({ children }: { children: React.ReactNode }) {
   const { isPopout: isPopoutWindow, noteId: popoutNoteId } = useMemo(
@@ -918,6 +932,8 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
   // 파일 기준 동기화 추적
   const lastSavedRef = useRef(new Map<string, string>());
   const lastWrittenRef = useRef(new Map<string, number>());
+  /** 다른 창에서 받은 버전의 updatedAt (노트별 최근 MAX_WINDOW_SYNCED개) */
+  const windowSyncedAtRef = useRef(new Map<string, Set<number>>());
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isSavePendingRef = useRef(false);
   const flushSaveRef = useRef<(() => Promise<void>) | null>(null);
@@ -946,6 +962,10 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           if (!merged.changed || !merged.appliedNote) return prev;
           lastProcessedNoteRef.current.set(incoming.id, merged.appliedNote);
           lastWrittenRef.current.set(incoming.id, Date.now() + 5000);
+          const synced = windowSyncedAtRef.current.get(incoming.id) ?? new Set<number>();
+          synced.add(incoming.updatedAt);
+          if (synced.size > MAX_WINDOW_SYNCED) synced.delete(synced.values().next().value!);
+          windowSyncedAtRef.current.set(incoming.id, synced);
           return merged.notes;
         });
         setExternalChange((cur) => (cur?.noteId === incoming.id ? null : cur));
@@ -1169,7 +1189,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
                 todoMeta: parsed.todoMeta,
                 systemGroupType: parsed.systemGroupType,
                 syncedAt: GoogleDriveService.getNoteSyncedAt(parsed.id) ?? undefined,
-                history: histories[parsed.id] ?? [],
+                history: await normalizeHistory(histories[parsed.id], headless),
                 createdAt: parsed.createdAt,
                 updatedAt: parsed.updatedAt,
               });
@@ -1219,6 +1239,59 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     if (!vaultMode || !ready) return;
     isSavePendingRef.current = true;
 
+    /**
+     * 저장 직전에, 이 창이 아직 모르는 외부 수정(MCP 등)이 디스크에 있으면 합친다. 없으면 null.
+     * 같은 글을 양쪽에서 바꿨으면 입력 중이던 내용을 남기고, 외부 버전은 노트 기록에 넣는다.
+     */
+    const mergeUnseenExternalEdit = async (vault: VaultApi, headless: Headless, note: Note, mineText: string) => {
+      const knownText = lastSavedRef.current.get(note.id);
+      if (knownText === undefined) return null;
+      const diskText = await vault.read(note.id);
+      if (diskText == null || diskText === knownText) return null;
+      const base = parseNoteFile(note.id, knownText);
+      const disk = parseNoteFile(note.id, diskText);
+      const mine = parseNoteFile(note.id, mineText);
+      if (!base || !disk || !mine) return null;
+      // 다른 BullsNote 창이 저장한 버전은 창 간 동기화로 이미 메모리에 반영돼 있다
+      if (windowSyncedAtRef.current.get(note.id)?.has(disk.updatedAt)) return null;
+
+      // mine 은 앱이 다시 쓴 Markdown 이므로 표기 차이(- 와 * 목록 등)를 본문 변경으로 보지 않도록 같은 변환을 거친다
+      const rewrite = async (md: string) => headless.toMarkdown(JSON.stringify(await headless.toBlocks(md)));
+      base.body = await rewrite(base.body);
+      disk.body = await rewrite(disk.body);
+
+      const { merged, conflict } = mergeNoteVersions(base, disk, mine);
+      const { body, id: _id, tags: _tags, createdAt: _createdAt, systemGroupType: _group, ...fields } = merged;
+      const toContent = async (md: string) =>
+        JSON.stringify(await headless.toBlocks(await swapAssetsToDataUrls(md, (name) => vault.readAsset(name))));
+      const mergedContent = body === mine.body ? null : await toContent(body);
+      const diskSnapshot: NoteSnapshot = {
+        title: disk.title,
+        content: stripInlineDataImagesForHistory(await toContent(disk.body)),
+        tags: disk.tags,
+        savedAt: Date.now(),
+      };
+      setNotes((prev) =>
+        prev.map((n) => {
+          if (n.id !== note.id) return n;
+          // 합치는 사이에 더 입력한 내용이 있으면 그 입력을 남긴다
+          const typedMore = mergedContent !== null && n.content !== note.content;
+          const content = mergedContent === null || typedMore ? n.content : mergedContent;
+          const title = n.title === note.title ? fields.title : n.title;
+          return {
+            ...n,
+            ...fields,
+            title,
+            content,
+            tags: extractHashtags(title, content),
+            history: conflict || typedMore ? [diskSnapshot, ...n.history].slice(0, MAX_HISTORY) : n.history,
+            updatedAt: Math.max(n.updatedAt, fields.updatedAt),
+          };
+        }),
+      );
+      return serializeNoteFile({ ...note, ...fields }, body);
+    };
+
     const doSave = async () => {
       const vault = getVault()!;
       try {
@@ -1235,8 +1308,10 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           );
           const text = serializeNoteFile(n, body);
           if (lastSavedRef.current.get(n.id) !== text) {
-            const written = await vault.write(n.id, text);
-            lastSavedRef.current.set(n.id, text);
+            const mergedText = await mergeUnseenExternalEdit(vault, headless, n, text);
+            const savedText = mergedText ?? text;
+            const written = await vault.write(n.id, savedText);
+            lastSavedRef.current.set(n.id, savedText);
             if (typeof written === 'number') {
               lastWrittenRef.current.set(n.id, written);
             } else {
@@ -1343,6 +1418,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     syncAppBadge(totalUnreadCount);
   }, [totalUnreadCount, isPopoutWindow]);
 
+  const syncReminderRef = useRef<((note: Note, prevCalendarEventId?: string | null) => void) | null>(null);
   const pollExternal = useCallback(async () => {
     const vault = getVault();
     if (!vault) return;
@@ -1376,6 +1452,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           const sidecar = (await vault.readSidecar()) as Record<string, unknown>;
           const histories = sidecarHistories(sidecar);
           const rawExtProjects = sidecarProjects(sidecar);
+          const history = await normalizeHistory(histories[parsed.id], headless);
           const { projects: extProjects } = ensureTodoProjectAndGroups(rawExtProjects, []);
           setProjects(extProjects);
           setNotes((prev) => {
@@ -1398,7 +1475,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
                 todoMeta: parsed.todoMeta,
                 systemGroupType: parsed.systemGroupType,
                 syncedAt: GoogleDriveService.getNoteSyncedAt(parsed.id) ?? undefined,
-                history: histories[parsed.id] ?? [],
+                history,
                 createdAt: parsed.createdAt,
                 updatedAt: parsed.updatedAt,
               },
@@ -1417,18 +1494,26 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
           const withUrls = await swapAssetsToDataUrls(parsed.body, (name) => vault.readAsset(name));
           const blocks = await headless.toBlocks(withUrls);
           const content = JSON.stringify(blocks);
-          const apply = () =>
+          // 파일을 읽는 사이 입력이 시작됐으면 저장할 때 합친다 (mergeUnseenExternalEdit)
+          if (isSavePendingRef.current) return;
+          // 본문이 그대로면(할일 완료·일정 변경 등) 메모리의 블록을 유지해 Markdown 변환으로 잃는 서식·블록 id 를 지킨다
+          const savedText = lastSavedRef.current.get(f.id);
+          const saved = savedText === undefined ? null : parseNoteFile(f.id, savedText);
+          const bodyChanged = !saved || saved.body.trim() !== parsed.body.trim();
+          const textChanged = bodyChanged || saved?.title !== parsed.title;
+          const apply = () => {
+            const before = notesRef.current.find((n) => n.id === f.id);
             setNotes((prev) =>
               prev.map((n) =>
                 n.id === f.id
                   ? {
-                      ...n,
+                      ...(textChanged ? withHistory(n, true) : n),
                       title: parsed.title,
                       projectId: parsed.projectId,
                       color: parsed.color || 'blue',
                       reminder: parsed.reminder || null,
-                      content,
-                      tags: extractHashtags(parsed.title, content),
+                      content: bodyChanged ? content : n.content,
+                      tags: extractHashtags(parsed.title, bodyChanged ? content : n.content),
                       pinned: parsed.pinned,
                       favorite: parsed.favorite,
                       parentId: parsed.parentId,
@@ -1441,10 +1526,25 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
                   : n,
               ),
             );
+            // 이미 Google 캘린더에 올라간 알림이면 바뀐 시각·상태를 캘린더 일정에도 반영
+            const eventId = before?.reminder?.calendarEventId;
+            if (
+              before &&
+              eventId &&
+              (parsed.reminder?.targetAt !== before.reminder?.targetAt ||
+                parsed.title !== before.title ||
+                parsed.todoMeta?.status !== before.todoMeta?.status)
+            ) {
+              syncReminderRef.current?.(
+                { ...before, title: parsed.title, reminder: parsed.reminder || null, todoMeta: parsed.todoMeta ?? before.todoMeta },
+                eventId,
+              );
+            }
+          };
           if (selectedIdRef.current === f.id) {
             const currentInMem = notesRef.current.find((n) => n.id === f.id);
             if (currentInMem && parsed.updatedAt <= currentInMem.updatedAt) {
-              lastSavedRef.current.set(f.id, text);
+              // lastSavedRef 는 그대로 두어, 다음 저장 때 mergeUnseenExternalEdit 가 이 외부 버전을 합치게 한다
               lastWrittenRef.current.set(f.id, f.mtimeMs);
               continue;
             }
@@ -1948,6 +2048,7 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
     },
     [queueNoteSync],
   );
+  syncReminderRef.current = syncNoteReminderWithCalendar;
 
   const remove = useCallback(
     (id: string) => {

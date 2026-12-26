@@ -53,7 +53,7 @@ export function serializeNoteFile(note: Note, body: string): string {
     `updatedAt: ${esc(note.updatedAt)}`,
     '---',
     '',
-    body.replace(/\s+$/, ''),
+    body.trimEnd(),
     '',
   ];
   return lines.join('\n');
@@ -116,7 +116,7 @@ export function parseNoteFile(id: string, text: string): ParsedNoteFile | null {
     systemGroupType,
     createdAt: num(meta.createdAt),
     updatedAt: num(meta.updatedAt),
-    body: m[2].replace(/\s+$/, ''),
+    body: m[2].trimEnd(),
   };
 }
 
@@ -232,4 +232,29 @@ export function sidecarProjects(sidecar: Record<string, unknown>): Project[] {
       typeof (x as Project).name === 'string',
   );
   return list.length > 0 ? list : DEFAULT_PROJECTS;
+}
+
+const MERGE_FIELDS = [
+  'title', 'projectId', 'color', 'reminder', 'parentId', 'pinned', 'favorite', 'attachments', 'comments', 'todoMeta', 'body',
+] as const;
+
+/**
+ * 앱이 저장하려는 버전(mine)과 그 사이 외부(MCP 등)에서 바뀐 디스크 버전(disk)을 공통 조상(base) 기준으로 합친다.
+ * 한쪽만 바꾼 항목은 바꾼 쪽을, 양쪽이 바꾼 항목은 mine 을 따른다. 제목·본문이 양쪽에서 다르게 바뀌었으면 conflict
+ */
+export function mergeNoteVersions(
+  base: ParsedNoteFile,
+  disk: ParsedNoteFile,
+  mine: ParsedNoteFile,
+): { merged: ParsedNoteFile; conflict: boolean } {
+  const key = (v: ParsedNoteFile, f: (typeof MERGE_FIELDS)[number]) =>
+    f === 'body' ? v.body.trim() : JSON.stringify(v[f] ?? null);
+  const merged = { ...mine, updatedAt: Math.max(mine.updatedAt, disk.updatedAt) + 1 };
+  let conflict = false;
+  for (const f of MERGE_FIELDS) {
+    if (key(disk, f) === key(base, f) || key(disk, f) === key(mine, f)) continue;
+    if (key(mine, f) === key(base, f)) Object.assign(merged, { [f]: disk[f] });
+    else if (f === 'title' || f === 'body') conflict = true;
+  }
+  return { merged, conflict };
 }
