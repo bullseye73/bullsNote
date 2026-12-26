@@ -73,7 +73,15 @@ import { GoogleDriveConfig, GoogleDriveService, GoogleUserInfo } from '../model/
 import { GoogleCalendarService } from '../model/GoogleCalendarService';
 import { GoogleTasksService, applyTaskSyncResult, hasLocalTaskChanges } from '../model/GoogleTasksService';
 import { PrimarySyncEngine, SupabaseService, SupabaseUserInfo, resolvePrimarySyncEngine } from '../model/SupabaseService';
-import { advanceSyncCursor, createMinGapGate, loadSyncCursor, planPull, saveSyncCursor } from '../model/SyncCursor';
+import {
+  SERVER_CURSOR_FULL_RESYNC_INTERVAL_MS,
+  SERVER_CURSOR_OVERLAP_MS,
+  advanceSyncCursor,
+  createMinGapGate,
+  loadSyncCursor,
+  planPull,
+  saveSyncCursor,
+} from '../model/SyncCursor';
 import { applyRemoteHistory } from '../model/NoteHistorySync';
 export { resolvePrimarySyncEngine };
 export type { PrimarySyncEngine };
@@ -3007,12 +3015,37 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
       // 계정 전환 때는 로컬이 이 계정의 기준 데이터가 아니므로 커서와 관계없이 전체 pull
       const hasLocalData = notesRef.current.length > 0 && !accountSwitched;
 
-      // 3) 증분 pull: 커서 이후 변경분만 받아 egress(전송량)를 줄인다 (24시간마다 전체 pull로 보정)
-      const cursorScope = `supabase.${user.id}`;
-      const prevCursor = loadSyncCursor(cursorScope);
+      // 3) 증분 pull: 서버 시각(server_updated_at) 커서 이후 변경분만 받아 egress(전송량)를 줄인다.
+      //    서버 시각이라 기기 시계 차이·늦게 올라온 오프라인 수정분도 놓치지 않는다.
+      //    컬럼이 없으면(마이그레이션 전) 기기 시각 커서로 자동 전환된다 (24시간마다 전체 pull로 보정).
+      const serverCursorScope = `supabase-srv.${user.id}`;
+      const legacyCursorScope = `supabase.${user.id}`;
       const pullStartedAt = Date.now();
-      const { since } = planPull(prevCursor, pullStartedAt, { hasLocalData });
-      const remote = await SupabaseService.pullAll(user.id, { since });
+      const prevServerCursor = loadSyncCursor(serverCursorScope);
+      const serverPlan = planPull(prevServerCursor, pullStartedAt, {
+        hasLocalData,
+        overlapMs: SERVER_CURSOR_OVERLAP_MS,
+        fullResyncIntervalMs: SERVER_CURSOR_FULL_RESYNC_INTERVAL_MS,
+      });
+      let remote = await SupabaseService.pullAll(user.id, {
+        since: serverPlan.since,
+        cursorColumn: 'server_updated_at',
+      });
+      let cursorScope = serverCursorScope;
+      let prevCursor = prevServerCursor;
+      let since = serverPlan.since;
+      let localSince = serverPlan.localSince;
+      if (remote.cursorColumn === 'updated_at') {
+        // 서버 시각 컬럼이 없어 기기 시각 기준으로 받았으므로, 기기 시각 커서로 다시 계획해 받는다
+        cursorScope = legacyCursorScope;
+        prevCursor = loadSyncCursor(legacyCursorScope);
+        const legacyPlan = planPull(prevCursor, pullStartedAt, { hasLocalData });
+        since = legacyPlan.since;
+        localSince = legacyPlan.localSince;
+        if (since !== serverPlan.since) {
+          remote = await SupabaseService.pullAll(user.id, { since, cursorColumn: 'updated_at' });
+        }
+      }
       // 삭제 대기 중인 항목은 원격에 살아 있어도 툼스톤으로 취급
       const remoteNotes = SupabaseService.maskPendingDeletedRows(remote.notes, pendingDeletes.notes);
       const remoteProjects = SupabaseService.maskPendingDeletedRows(remote.projects, pendingDeletes.projects);
@@ -3067,9 +3100,11 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
             return n;
           });
         }
-        const noteMerge = SupabaseService.mergeNotesWithRemote(carriedNotes, remoteNotes, { partialSince: since });
+        // 증분 병합: 응답에 없는 로컬 항목은 이 기기 시계로 마지막 동기화 이후 바뀐 것만 올린다
+        const partialSince = since === null ? null : localSince;
+        const noteMerge = SupabaseService.mergeNotesWithRemote(carriedNotes, remoteNotes, { partialSince });
         const projMerge = SupabaseService.mergeProjectsWithRemote(carriedProjects, remoteProjects, {
-          partialSince: since,
+          partialSince,
         });
         const ensured = ensureTodoProjectAndGroups(projMerge.projects, noteMerge.notes);
         return {
@@ -3164,7 +3199,9 @@ export function NotesProvider({ children }: { children: React.ReactNode }) {
         cursorScope,
         advanceSyncCursor(prevCursor, {
           full: since === null,
-          updatedAts: [...remote.notes, ...remote.projects].map((r) => Number(r.updated_at)),
+          updatedAts: [...remote.notes, ...remote.projects].map((r) =>
+            Number(remote.cursorColumn === 'server_updated_at' ? r.server_updated_at : r.updated_at),
+          ),
           now: pullStartedAt,
         }),
       );

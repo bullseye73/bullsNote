@@ -90,7 +90,7 @@ create table if not exists public.bullsnote_note_history (
 create index if not exists idx_bullsnote_note_history_user_server
   on public.bullsnote_note_history (user_id, server_at);
 
-grant select, insert, update, delete on table public.bullsnote_note_history to authenticated;
+grant select, insert, delete on table public.bullsnote_note_history to authenticated;  -- insert-only (UPDATE 없음)
 alter table public.bullsnote_note_history enable row level security;
 
 drop policy if exists "bullsnote_note_history_owner_all" on public.bullsnote_note_history;
@@ -143,3 +143,56 @@ drop trigger if exists trg_bullsnote_cleanup_note_history on public.bullsnote_no
 create trigger trg_bullsnote_cleanup_note_history
   after insert or update of deleted on public.bullsnote_notes
   for each row when (new.deleted) execute function public.bullsnote_cleanup_note_history();
+
+-- 9. 서버 시각 증분 커서 (기존 프로젝트는 supabase/migrate_server_cursor.sql 실행)
+--    server_updated_at은 삽입·갱신 때마다 서버가 매기는 시각(ms)이며, 앱의 증분 pull 커서로 쓴다.
+alter table public.bullsnote_notes
+  add column if not exists server_updated_at bigint not null
+  default (floor(extract(epoch from clock_timestamp()) * 1000))::bigint;
+alter table public.bullsnote_projects
+  add column if not exists server_updated_at bigint not null
+  default (floor(extract(epoch from clock_timestamp()) * 1000))::bigint;
+
+create or replace function public.bullsnote_touch_server_updated_at()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+begin
+  new.server_updated_at := (floor(extract(epoch from clock_timestamp()) * 1000))::bigint;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_bullsnote_notes_server_updated_at on public.bullsnote_notes;
+create trigger trg_bullsnote_notes_server_updated_at
+  before insert or update on public.bullsnote_notes
+  for each row execute function public.bullsnote_touch_server_updated_at();
+
+drop trigger if exists trg_bullsnote_projects_server_updated_at on public.bullsnote_projects;
+create trigger trg_bullsnote_projects_server_updated_at
+  before insert or update on public.bullsnote_projects
+  for each row execute function public.bullsnote_touch_server_updated_at();
+
+create index if not exists idx_bullsnote_notes_user_server
+  on public.bullsnote_notes (user_id, server_updated_at, id);
+create index if not exists idx_bullsnote_projects_user_server
+  on public.bullsnote_projects (user_id, server_updated_at, id);
+
+create or replace function public.bullsnote_touch_history_server_at()
+returns trigger
+language plpgsql
+set search_path = public
+as $$
+begin
+  new.server_at := (floor(extract(epoch from clock_timestamp()) * 1000))::bigint;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_bullsnote_note_history_server_at on public.bullsnote_note_history;
+create trigger trg_bullsnote_note_history_server_at
+  before insert on public.bullsnote_note_history
+  for each row execute function public.bullsnote_touch_history_server_at();
+
+revoke update on table public.bullsnote_note_history from authenticated;

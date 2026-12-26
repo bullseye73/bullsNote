@@ -34,6 +34,8 @@ export interface RemoteNoteRow {
   data: Note;
   updated_at: number;
   deleted: boolean;
+  /** 서버가 매긴 마지막 변경 시각(ms). 마이그레이션 후에만 존재 (증분 커서용) */
+  server_updated_at?: number;
 }
 
 export interface RemoteProjectRow {
@@ -42,6 +44,8 @@ export interface RemoteProjectRow {
   data: Project;
   updated_at: number;
   deleted: boolean;
+  /** 서버가 매긴 마지막 변경 시각(ms). 마이그레이션 후에만 존재 (증분 커서용) */
+  server_updated_at?: number;
 }
 
 export interface SupabaseSettingsPayload {
@@ -603,7 +607,7 @@ export async function fetchAllPages<T>(
   const all: T[] = [];
   for (let from = 0; ; from += pageSize) {
     const { data, error } = await fetchPage(from, from + pageSize - 1);
-    if (error) throw new Error(formatSupabaseError(error));
+    if (error) throw toSupabaseError(error);
     const rows = data ?? [];
     all.push(...rows);
     if (rows.length < pageSize) break;
@@ -611,17 +615,63 @@ export async function fetchAllPages<T>(
   return all;
 }
 
+/** PostgREST/Postgres 원본 오류(code 등)를 잃지 않도록 cause로 보존한 Error */
+function toSupabaseError(error: unknown): Error {
+  const err = new Error(formatSupabaseError(error)) as Error & { cause?: unknown };
+  err.cause = error;
+  return err;
+}
+
+/** 서버 시각 컬럼(server_updated_at)이 아직 없을 때(마이그레이션 전)의 오류인지 */
+export function isMissingServerCursorColumnError(err: unknown): boolean {
+  const raw = (err as { cause?: unknown } | null)?.cause ?? err;
+  const code = (raw as { code?: unknown } | null)?.code;
+  if (code === '42703') return true; // Postgres undefined_column
+  const message = String((raw as { message?: unknown } | null)?.message ?? '');
+  return message.includes('server_updated_at');
+}
+
+export type PullCursorColumn = 'server_updated_at' | 'updated_at';
+
 /**
- * 원격 데이터 조회. since가 주어지면 updated_at > since 인 노트·프로젝트만 받는다(증분).
+ * 서버 시각 커서로 keyset 페이지 조회: (server_updated_at, id) 순서로 마지막 행 뒤만 요청한다.
+ * offset 방식은 조회 도중 행이 갱신되어 순서가 바뀌면 한 칸씩 밀려 행을 건너뛸 수 있다.
+ */
+export async function fetchAllByServerCursor<T extends { id: string; server_updated_at?: number }>(
+  fetchPage: (after: { ts: number; id: string } | null, limit: number) => PromiseLike<PageResult<T>>,
+  pageSize: number = PULL_PAGE_SIZE,
+): Promise<T[]> {
+  if (!Number.isFinite(pageSize) || pageSize <= 0) {
+    throw new Error('pageSize는 1 이상이어야 합니다.');
+  }
+  const all: T[] = [];
+  let after: { ts: number; id: string } | null = null;
+  for (;;) {
+    const { data, error } = await fetchPage(after, pageSize);
+    if (error) throw toSupabaseError(error);
+    const rows = data ?? [];
+    all.push(...rows);
+    if (rows.length < pageSize) break;
+    const last = rows[rows.length - 1];
+    after = { ts: Number(last.server_updated_at ?? 0), id: last.id };
+  }
+  return all;
+}
+
+/**
+ * 원격 데이터 조회. since가 주어지면 cursorColumn > since 인 노트·프로젝트만 받는다(증분).
+ * cursorColumn 기본값은 서버 시각(server_updated_at)이며, 컬럼이 없으면(마이그레이션 전)
+ * 기기 시각(updated_at) 방식으로 자동 전환하고 실제로 쓴 컬럼을 돌려준다.
  * 설정은 사용자당 1행이라 항상 받는다.
  */
 export async function pullAll(
   userId: string,
-  options: { since?: number | null } = {},
+  options: { since?: number | null; cursorColumn?: PullCursorColumn } = {},
 ): Promise<{
   notes: RemoteNoteRow[];
   projects: RemoteProjectRow[];
   settings: RemoteSettingsRow | null;
+  cursorColumn: PullCursorColumn;
 }> {
   const client = getSupabaseClient();
   if (!client) {
@@ -629,7 +679,29 @@ export async function pullAll(
   }
 
   const since = typeof options.since === 'number' ? options.since : null;
-  const selectRows = <Row>(table: 'bullsnote_notes' | 'bullsnote_projects') =>
+  const preferred: PullCursorColumn = options.cursorColumn ?? 'server_updated_at';
+
+  const selectByServer = <Row extends { id: string; server_updated_at?: number }>(
+    table: 'bullsnote_notes' | 'bullsnote_projects',
+  ) =>
+    fetchAllByServerCursor<Row>((after, limit) => {
+      let query = client
+        .from(table)
+        .select('id, user_id, data, updated_at, deleted, server_updated_at')
+        .eq('user_id', userId);
+      if (since !== null) query = query.gt('server_updated_at', since);
+      if (after) {
+        query = query.or(
+          `server_updated_at.gt.${after.ts},and(server_updated_at.eq.${after.ts},id.gt.${JSON.stringify(after.id)})`,
+        );
+      }
+      return query
+        .order('server_updated_at', { ascending: true })
+        .order('id', { ascending: true })
+        .limit(limit) as unknown as PromiseLike<PageResult<Row>>;
+    });
+
+  const selectByUpdatedAt = <Row>(table: 'bullsnote_notes' | 'bullsnote_projects') =>
     fetchAllPages<Row>((from, to) => {
       let query = client.from(table).select('id, user_id, data, updated_at, deleted').eq('user_id', userId);
       if (since !== null) query = query.gt('updated_at', since);
@@ -639,22 +711,44 @@ export async function pullAll(
         .range(from, to) as unknown as PromiseLike<PageResult<Row>>;
     });
 
-  const [notes, projects, settingsRes] = await Promise.all([
-    selectRows<RemoteNoteRow>('bullsnote_notes'),
-    selectRows<RemoteProjectRow>('bullsnote_projects'),
-    client
-      .from('bullsnote_settings')
-      .select('user_id, data, updated_at, deleted')
-      .eq('user_id', userId)
-      .maybeSingle(),
-  ]);
+  const settingsPromise = client
+    .from('bullsnote_settings')
+    .select('user_id, data, updated_at, deleted')
+    .eq('user_id', userId)
+    .maybeSingle();
 
+  let cursorColumn: PullCursorColumn = preferred;
+  let notes: RemoteNoteRow[];
+  let projects: RemoteProjectRow[];
+  if (preferred === 'server_updated_at') {
+    try {
+      [notes, projects] = await Promise.all([
+        selectByServer<RemoteNoteRow>('bullsnote_notes'),
+        selectByServer<RemoteProjectRow>('bullsnote_projects'),
+      ]);
+    } catch (err) {
+      if (!isMissingServerCursorColumnError(err)) throw err;
+      cursorColumn = 'updated_at';
+      [notes, projects] = await Promise.all([
+        selectByUpdatedAt<RemoteNoteRow>('bullsnote_notes'),
+        selectByUpdatedAt<RemoteProjectRow>('bullsnote_projects'),
+      ]);
+    }
+  } else {
+    [notes, projects] = await Promise.all([
+      selectByUpdatedAt<RemoteNoteRow>('bullsnote_notes'),
+      selectByUpdatedAt<RemoteProjectRow>('bullsnote_projects'),
+    ]);
+  }
+
+  const settingsRes = await settingsPromise;
   if (settingsRes.error) throw new Error(formatSupabaseError(settingsRes.error));
 
   return {
     notes,
     projects,
     settings: (settingsRes.data ?? null) as RemoteSettingsRow | null,
+    cursorColumn,
   };
 }
 
@@ -1095,6 +1189,8 @@ export const SupabaseService = {
   softDeleteProjects,
   upsertSettings,
   fetchAllPages,
+  fetchAllByServerCursor,
+  isMissingServerCursorColumnError,
   getPendingDeletes,
   addPendingDeletes,
   removePendingDeletes,

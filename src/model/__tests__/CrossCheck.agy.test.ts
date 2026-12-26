@@ -85,49 +85,49 @@ describe('CrossCheck — SyncCursor 경계 사례', () => {
     it('cursor가 overlapMs보다 작거나 같으면 since는 음수가 되지 않고 0으로 하한 고정된다', () => {
       expect(
         planPull({ cursor: 1000, lastFullAt: NOW - 1000 }, NOW, { hasLocalData: true }),
-      ).toEqual({ since: 0 });
+      ).toMatchObject({ since: 0 });
       expect(
         planPull({ cursor: SYNC_CURSOR_OVERLAP_MS, lastFullAt: NOW - 1000 }, NOW, { hasLocalData: true }),
-      ).toEqual({ since: 0 });
+      ).toMatchObject({ since: 0 });
       expect(
         planPull({ cursor: SYNC_CURSOR_OVERLAP_MS + 1, lastFullAt: NOW - 1000 }, NOW, { hasLocalData: true }),
-      ).toEqual({ since: 1 });
+      ).toMatchObject({ since: 1 });
     });
 
     it('overlapMs가 0이면 커서 값을 그대로 since로 사용한다', () => {
       expect(
         planPull({ cursor: 5000, lastFullAt: NOW - 1000 }, NOW, { hasLocalData: true, overlapMs: 0 }),
-      ).toEqual({ since: 5000 });
+      ).toMatchObject({ since: 5000 });
       expect(
         planPull({ cursor: 0, lastFullAt: NOW - 1000 }, NOW, { hasLocalData: true, overlapMs: 0 }),
-      ).toEqual({ since: 0 });
+      ).toMatchObject({ since: 0 });
     });
 
     it('경과 시간이 fullResyncIntervalMs와 정확히 같으면 증분 pull을 유지하고, 1ms라도 초과하면 전체 pull을 한다', () => {
       const exactBoundary = { cursor: NOW - 1000, lastFullAt: NOW - FULL_RESYNC_INTERVAL_MS };
-      expect(planPull(exactBoundary, NOW, { hasLocalData: true })).toEqual({
+      expect(planPull(exactBoundary, NOW, { hasLocalData: true })).toMatchObject({
         since: NOW - 1000 - SYNC_CURSOR_OVERLAP_MS,
       });
 
       const overBoundary = { cursor: NOW - 1000, lastFullAt: NOW - FULL_RESYNC_INTERVAL_MS - 1 };
-      expect(planPull(overBoundary, NOW, { hasLocalData: true })).toEqual({ since: null });
+      expect(planPull(overBoundary, NOW, { hasLocalData: true })).toMatchObject({ since: null });
     });
 
     it('fullResyncIntervalMs가 0일 때도 > 0 경계에서만 전체 pull로 전환한다', () => {
       const sameTick = { cursor: 5000, lastFullAt: NOW };
       expect(
         planPull(sameTick, NOW, { hasLocalData: true, overlapMs: 1000, fullResyncIntervalMs: 0 }),
-      ).toEqual({ since: 4000 });
+      ).toMatchObject({ since: 4000 });
 
       const oneMsLater = { cursor: 5000, lastFullAt: NOW - 1 };
       expect(
         planPull(oneMsLater, NOW, { hasLocalData: true, overlapMs: 1000, fullResyncIntervalMs: 0 }),
-      ).toEqual({ since: null });
+      ).toMatchObject({ since: null });
     });
 
     it('로컬 시계가 lastFullAt보다 뒤로 간 경우에도 전체 pull로 오작동하지 않고 증분 커서를 반환한다', () => {
       const futureLastFull = { cursor: NOW - 500, lastFullAt: NOW + 60_000 };
-      expect(planPull(futureLastFull, NOW, { hasLocalData: true })).toEqual({
+      expect(planPull(futureLastFull, NOW, { hasLocalData: true })).toMatchObject({
         since: NOW - 500 - SYNC_CURSOR_OVERLAP_MS,
       });
     });
@@ -136,11 +136,11 @@ describe('CrossCheck — SyncCursor 경계 사례', () => {
   describe('advanceSyncCursor — 빈 updatedAts 및 비정상 값 처리', () => {
     it('증분 pull에서 updatedAts가 비어 있으면 이전 cursor와 lastFullAt을 그대로 유지한다', () => {
       const prev = { cursor: 500, lastFullAt: 100 };
-      expect(advanceSyncCursor(prev, { full: false, updatedAts: [], now: NOW })).toEqual({
+      expect(advanceSyncCursor(prev, { full: false, updatedAts: [], now: NOW })).toMatchObject({
         cursor: 500,
         lastFullAt: 100,
       });
-      expect(advanceSyncCursor(null, { full: false, updatedAts: [], now: NOW })).toEqual({
+      expect(advanceSyncCursor(null, { full: false, updatedAts: [], now: NOW })).toMatchObject({
         cursor: 0,
         lastFullAt: 0,
       });
@@ -148,11 +148,11 @@ describe('CrossCheck — SyncCursor 경계 사례', () => {
 
     it('전체 pull은 이전 커서보다 작은 updatedAts나 빈 배열이 오면 커서를 새로 계산(재설정)한다', () => {
       const prev = { cursor: 9999, lastFullAt: 100 };
-      expect(advanceSyncCursor(prev, { full: true, updatedAts: [100, 250], now: NOW })).toEqual({
+      expect(advanceSyncCursor(prev, { full: true, updatedAts: [100, 250], now: NOW })).toMatchObject({
         cursor: 250,
         lastFullAt: NOW,
       });
-      expect(advanceSyncCursor(prev, { full: true, updatedAts: [], now: NOW })).toEqual({
+      expect(advanceSyncCursor(prev, { full: true, updatedAts: [], now: NOW })).toMatchObject({
         cursor: 0,
         lastFullAt: NOW,
       });
@@ -166,7 +166,7 @@ describe('CrossCheck — SyncCursor 경계 사례', () => {
           updatedAts: [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -100, 75],
           now: NOW,
         }),
-      ).toEqual({ cursor: 75, lastFullAt: 10 });
+      ).toMatchObject({ cursor: 75, lastFullAt: 10 });
 
       expect(
         advanceSyncCursor(null, {
@@ -174,7 +174,7 @@ describe('CrossCheck — SyncCursor 경계 사례', () => {
           updatedAts: [Number.NaN, Number.POSITIVE_INFINITY, -50],
           now: NOW,
         }),
-      ).toEqual({ cursor: 0, lastFullAt: NOW });
+      ).toMatchObject({ cursor: 0, lastFullAt: NOW });
     });
   });
 
@@ -183,8 +183,8 @@ describe('CrossCheck — SyncCursor 경계 사례', () => {
       saveSyncCursor('notes:u1', { cursor: 100, lastFullAt: 200 });
       saveSyncCursor('history:u1', { cursor: 300, lastFullAt: 400 });
 
-      expect(loadSyncCursor('notes:u1')).toEqual({ cursor: 100, lastFullAt: 200 });
-      expect(loadSyncCursor('history:u1')).toEqual({ cursor: 300, lastFullAt: 400 });
+      expect(loadSyncCursor('notes:u1')).toMatchObject({ cursor: 100, lastFullAt: 200 });
+      expect(loadSyncCursor('history:u1')).toMatchObject({ cursor: 300, lastFullAt: 400 });
       expect(loadSyncCursor('notes:u2')).toBeNull();
     });
 

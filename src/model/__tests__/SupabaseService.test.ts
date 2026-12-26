@@ -254,12 +254,30 @@ describe('SupabaseService', () => {
         const log = (calls[table] ??= []);
         let range: [number, number] | null = null;
         const q: Record<string, unknown> = {};
-        for (const op of ['select', 'eq', 'gt', 'order', 'upsert']) {
+        let limitN: number | null = null;
+        let afterFilter: string | null = null;
+        let selectCols = '';
+        for (const op of ['eq', 'gt', 'order', 'upsert']) {
           q[op] = (...args: unknown[]) => {
             log.push({ op, args });
             return q;
           };
         }
+        q.select = (...args: unknown[]) => {
+          log.push({ op: 'select', args });
+          selectCols = String(args[0] ?? '');
+          return q;
+        };
+        q.or = (filter: string) => {
+          log.push({ op: 'or', args: [filter] });
+          afterFilter = filter;
+          return q;
+        };
+        q.limit = (n: number) => {
+          log.push({ op: 'limit', args: [n] });
+          limitN = n;
+          return q;
+        };
         q.range = (from: number, to: number) => {
           log.push({ op: 'range', args: [from, to] });
           range = [from, to];
@@ -267,19 +285,41 @@ describe('SupabaseService', () => {
         };
         q.maybeSingle = () => Promise.resolve({ data: null, error: null });
         q.then = (resolve: (v: unknown) => unknown) => {
-          const all = tableData[table] ?? [];
-          const data = range ? all.slice(range[0], range[1] + 1) : all;
+          if (missingServerColumn && selectCols.includes('server_updated_at')) {
+            return Promise.resolve({
+              data: null,
+              error: { code: '42703', message: `column ${table}.server_updated_at does not exist` },
+            }).then(resolve);
+          }
+          let all = (tableData[table] ?? []) as Array<{ id: string; server_updated_at?: number }>;
+          if (afterFilter) {
+            // keyset: server_updated_at.gt.T,and(server_updated_at.eq.T,id.gt."ID")
+            const m = /server_updated_at\.gt\.(\d+),and\(server_updated_at\.eq\.(\d+),id\.gt\.(".*")\)/.exec(afterFilter);
+            if (m) {
+              const ts = Number(m[1]);
+              const id = JSON.parse(m[3]) as string;
+              all = all.filter(
+                (r) => Number(r.server_updated_at) > ts || (Number(r.server_updated_at) === ts && r.id > id),
+              );
+            }
+          }
+          let data: unknown[] = range ? all.slice(range[0], range[1] + 1) : all;
+          if (limitN !== null) data = data.slice(0, limitN);
           return Promise.resolve({ data, error: null }).then(resolve);
         };
         return q;
       });
       return calls;
     };
+    let missingServerColumn = false;
+    beforeEach(() => {
+      missingServerColumn = false;
+    });
     const opsOf = (calls: Call[] | undefined, op: string) => (calls ?? []).filter((c) => c.op === op).map((c) => c.args);
 
     it('since가 있으면 노트·프로젝트에 updated_at > since 필터를 걸고 설정에는 걸지 않는다', async () => {
       const calls = setupClient();
-      await pullAll('u1', { since: 1234 });
+      await pullAll('u1', { since: 1234, cursorColumn: 'updated_at' });
       expect(opsOf(calls.bullsnote_notes, 'gt')).toEqual([['updated_at', 1234]]);
       expect(opsOf(calls.bullsnote_projects, 'gt')).toEqual([['updated_at', 1234]]);
       expect(opsOf(calls.bullsnote_settings, 'gt')).toEqual([]);
@@ -287,7 +327,7 @@ describe('SupabaseService', () => {
 
     it('since가 없으면 전체를 조회한다', async () => {
       const calls = setupClient();
-      await pullAll('u1');
+      await pullAll('u1', { cursorColumn: 'updated_at' });
       expect(opsOf(calls.bullsnote_notes, 'gt')).toEqual([]);
       expect(opsOf(calls.bullsnote_projects, 'gt')).toEqual([]);
     });
@@ -295,13 +335,68 @@ describe('SupabaseService', () => {
     it('페이지 크기(PULL_PAGE_SIZE)를 넘으면 페이지를 나눠 모두 받는다', async () => {
       const rows = Array.from({ length: 1200 }, (_, i) => ({ id: `n${i}`, data: {}, updated_at: i, deleted: false }));
       const calls = setupClient({ bullsnote_notes: rows });
-      const res = await pullAll('u1');
+      const res = await pullAll('u1', { cursorColumn: 'updated_at' });
       expect(res.notes).toHaveLength(1200);
       expect(opsOf(calls.bullsnote_notes, 'range')).toEqual([
         [0, 499],
         [500, 999],
         [1000, 1499],
       ]);
+    });
+
+    it('기본(서버 시각 커서)은 server_updated_at > since 로 조회하고 서버 시각 순으로 받는다', async () => {
+      const calls = setupClient();
+      const res = await pullAll('u1', { since: 1234 });
+      expect(res.cursorColumn).toBe('server_updated_at');
+      expect(opsOf(calls.bullsnote_notes, 'gt')).toEqual([['server_updated_at', 1234]]);
+      expect(opsOf(calls.bullsnote_projects, 'gt')).toEqual([['server_updated_at', 1234]]);
+      expect(opsOf(calls.bullsnote_notes, 'order')[0]).toEqual(['server_updated_at', { ascending: true }]);
+      expect(String(opsOf(calls.bullsnote_notes, 'select')[0][0])).toContain('server_updated_at');
+    });
+
+    it('서버 시각 커서는 keyset 방식으로 마지막 행 뒤만 이어서 받는다 (같은 시각 행도 빠짐없이)', async () => {
+      // 1200행, 페이지 경계(499/500)에 같은 server_updated_at이 걸치도록 구성
+      const rows = Array.from({ length: 1200 }, (_, i) => ({
+        id: `n${String(i).padStart(4, '0')}`,
+        data: {},
+        updated_at: i,
+        deleted: false,
+        server_updated_at: Math.floor(i / 3),
+      }));
+      const calls = setupClient({ bullsnote_notes: rows });
+      const res = await pullAll('u1');
+      expect(res.notes).toHaveLength(1200);
+      expect(new Set(res.notes.map((n) => n.id)).size).toBe(1200);
+      expect(opsOf(calls.bullsnote_notes, 'range')).toEqual([]);
+      const ors = opsOf(calls.bullsnote_notes, 'or').map((a) => String(a[0]));
+      expect(ors).toEqual([
+        'server_updated_at.gt.166,and(server_updated_at.eq.166,id.gt."n0499")',
+        'server_updated_at.gt.333,and(server_updated_at.eq.333,id.gt."n0999")',
+      ]);
+    });
+
+    it('server_updated_at 컬럼이 없으면(마이그레이션 전) 기기 시각 커서로 자동 전환한다', async () => {
+      const rows = [{ id: 'n1', data: {}, updated_at: 10, deleted: false }];
+      const calls = setupClient({ bullsnote_notes: rows });
+      missingServerColumn = true;
+      const res = await pullAll('u1', { since: 5 });
+      expect(res.cursorColumn).toBe('updated_at');
+      expect(res.notes.map((n) => n.id)).toEqual(['n1']);
+      expect(opsOf(calls.bullsnote_notes, 'gt')).toContainEqual(['updated_at', 5]);
+    });
+
+    it('컬럼 누락이 아닌 오류는 전환하지 않고 그대로 던진다', async () => {
+      setupClient();
+      const base = mockFrom.getMockImplementation()!;
+      mockFrom.mockImplementation((table: string) => {
+        const q = base(table) as Record<string, unknown>;
+        if (table === 'bullsnote_notes') {
+          q.then = (resolve: (v: unknown) => unknown) =>
+            Promise.resolve({ data: null, error: { code: '57014', message: 'canceling statement' } }).then(resolve);
+        }
+        return q;
+      });
+      await expect(pullAll('u1')).rejects.toThrow();
     });
 
     it('pullNoteHistory는 server_at > since 행만, 서버 시각 순으로 받는다', async () => {
